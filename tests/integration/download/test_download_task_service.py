@@ -165,3 +165,67 @@ def test_owned_tasks_use_internal_binding_and_exact_downloader(history_retained)
     assert service.downloading(owner_identity="different-account") == []
     tasks = [("first", "other"), ("first", "shared"), ("second", "shared")]
     assert seen == [("account-before-rename", tasks), ("different-account", tasks)]
+
+
+def test_owned_candidates_are_hints_only_and_never_leak_to_next_call():
+    """
+    账号绑定只用于预筛，多个实例同哈希及查询中归属变化仍需最终授权，失败后清理上下文。
+    """
+    from app.modules._base.downloader import _DownloaderModuleBase
+
+    server = Mock()
+    server.get_downloading_torrents.return_value = [DownloaderTorrent(downloader="qb", hash="one")]
+    keys = Mock(return_value=[("qb", "one")])
+    lookup = Mock(return_value={})
+
+    def fetch(**_kwargs):
+        """
+        保留模块调用入口，模拟另一个没有候选的实例。
+        """
+        return [_row for name in ("qb", "tr") for _row in _DownloaderModuleBase._downloading_tasks(server, name, "mp")]
+
+    service = DownloadTaskService(fetch, Mock(), Mock(), Mock(), Mock(), owned_task_keys=keys, get_owned_tasks=lookup)
+    assert not service.downloading(owner_identity="alice")
+    lookup.assert_called_once_with("alice", [("qb", "one")])
+    server.get_downloading_torrents.assert_called_once_with(ids=["one"], tags="mp")
+    keys.return_value = []
+    assert not service.downloading(owner_identity="bob")
+    assert server.get_downloading_torrents.call_count == 1
+    keys.return_value = [("qb", "one")]
+    server.get_downloading_torrents.side_effect = OSError()
+    with pytest.raises(OSError):
+        service.downloading(owner_identity="alice")
+    server.get_downloading_torrents.side_effect = None
+    assert _DownloaderModuleBase._downloading_tasks(server, "tr", "mp")
+    server.get_downloading_torrents.assert_called_with(tags="mp")
+
+
+def test_transfer_discards_partial_projection_on_interrupted_read():
+    """
+    首批读取完成后断线，原有列表接口完整重试之前不得将局部候选交给整理链。
+    """
+    from app.modules._base.downloader import _DownloaderModuleBase
+
+    class Interrupted:
+        """
+        先提供一个即将失效的候选，再模拟跨页断开。
+        """
+
+        @staticmethod
+        def iter_transfer(tags):
+            """
+            第一条转换完成后发生断线。
+            """
+            yield "old"
+            raise OSError(tags)
+
+        @staticmethod
+        def get_completed_torrents(tags, transfer):
+            """
+            实时复查仅保留新结果。
+            """
+            assert tags == "MP" and transfer
+            return ["new"]
+
+    result = _DownloaderModuleBase._transfer_tasks(Interrupted(), "MP", lambda key: [DownloaderTorrent(hash=key)])
+    assert [item.hash for item in result] == ["new"]

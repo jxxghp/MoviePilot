@@ -5,6 +5,7 @@ Transmission 下载模块，负责实例路由、任务投影与下载文件选�
 from __future__ import annotations
 
 import time
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Literal, Optional, Set, Tuple, Union, overload
 
@@ -235,28 +236,16 @@ class TransmissionModule(_DownloaderModuleBase[Transmission]):
             )
 
         if not added_torrent:
-            # 查询所有下载器的种子
-            torrents, error = server.get_torrents()
-            if error:
-                return None, None, None, "无法连接transmission下载器"
-            if torrents:
-                try:
-                    for torrent in torrents:
-                        candidate_hashes = {
-                            str(getattr(torrent, key, None) or "").lower()
-                            for key in ("hashString", "hash_string", "infohash_v1", "infohash_v2")
-                        }
-                        if expected_hashes.intersection(candidate_hashes):
-                            torrent_hash = torrent.hashString
-                            logger.warn(f"下载器中已存在该种子任务：{torrent_hash} - {torrent.name}")
-                            return self._finish_existing_task(
-                                server, torrent_hash,
-                                episodes, custom_words, downloader, episode_selection, confirmed_selection,
-                                user_specified=user_specified,
-                            )
-                finally:
-                    torrents.clear()
-                    del torrents
+            if expected_hashes:
+                torrent_hash, error = self._lookup_pending_task_hash(server, expected_hashes)
+                if error:
+                    return None, None, None, "无法连接transmission下载器"
+                if torrent_hash:
+                    logger.warn(f"下载器中已存在该种子任务：{torrent_hash}")
+                    return self._finish_existing_task(
+                        server, torrent_hash, episodes, custom_words, downloader, episode_selection, confirmed_selection,
+                        user_specified=user_specified,
+                    )
             return None, None, None, f"添加种子任务失败：{torrent_desc}"
         else:
             torrent_hash = added_torrent.hashString
@@ -606,6 +595,23 @@ class TransmissionModule(_DownloaderModuleBase[Transmission]):
                 ) if dlspeed > 0 else ''
             )
 
+        def project(name: Optional[str], server: Transmission, torrent_info: Torrent) -> list[DownloaderTorrent]:
+            """
+            单条检查整理标签与文件完整性，原始下载器任务不进入结果集合。
+            """
+            # 含"已整理"tag的不处理
+            if "已整理" in (torrent_info.labels or []):
+                return []
+            path = torrent_info.download_dir
+            # 无法获取下载路径的不处理
+            if not path:
+                logger.debug(f"未获取到 {torrent_info.name} 下载保存路径")
+                return []
+            return self._admit_transfer_torrent(
+                server, __build_torrent(name, torrent_info),
+                save_path=path, content_path=__get_torrent_path(torrent_info),
+            )
+
         if hashs:
             for name, server in servers.items():
                 torrents, _ = server.get_torrents(ids=hashs, tags=query_tags) or []
@@ -616,29 +622,11 @@ class TransmissionModule(_DownloaderModuleBase[Transmission]):
                     torrents.clear()
                     del torrents
         elif query_status == TorrentQueryStatus.TRANSFER:
-            # 获取已完成且未整理的
             for name, server in servers.items():
-                torrents = server.get_completed_torrents(tags=query_tags, transfer=True) or []
-                try:
-                    for torrent_info in torrents:
-                        # 含"已整理"tag的不处理
-                        if "已整理" in torrent_info.labels or []:
-                            continue
-                        path = torrent_info.download_dir
-                        # 无法获取下载路径的不处理
-                        if not path:
-                            logger.debug(f"未获取到 {torrent_info.name} 下载保存路径")
-                            continue
-                        ret_torrents.extend(self._admit_transfer_torrent(
-                            server, __build_torrent(name, torrent_info),
-                            save_path=path, content_path=__get_torrent_path(torrent_info),
-                        ))
-                finally:
-                    torrents.clear()
-                    del torrents
+                ret_torrents.extend(self._transfer_tasks(server, query_tags, partial(project, name, server)))
         elif query_status == TorrentQueryStatus.DOWNLOADING:
             for name, server in servers.items():
-                torrents = server.get_downloading_torrents(tags=query_tags) or []
+                torrents = self._downloading_tasks(server, name, query_tags)
                 try:
                     for torrent_info in torrents:
                         ret_torrents.append(__build_torrent(name, torrent_info))

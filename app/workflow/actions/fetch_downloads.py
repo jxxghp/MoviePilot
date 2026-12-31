@@ -2,7 +2,9 @@
 读取下载任务并写入工作流上下文。
 """
 
-from app.runtime.log import logger
+from itertools import batched
+from typing import Any
+
 from app.runtime.stop import runtime_stop_state
 from app.schemas.download import DownloadTask
 from app.schemas.workflow import ActionContext, ActionParams
@@ -54,28 +56,42 @@ class FetchDownloadsAction(BaseAction):
             self.job_done("无下载任务")
             return context
 
+        groups: dict[str | None, dict[str, list[DownloadTask]]] = {}
         for download in self._downloads:
-            if runtime_stop_state.is_workflow_stopped(workflow_id):
-                break
-            logger.info(f"获取下载任务 {download.download_id} 状态 ...")
-            if not download.download_id:
-                continue
-            torrents = ActionChain().list_torrents(
-                hashs=[download.download_id],
-                downloader=download.downloader,
-            )
-            if not torrents:
-                download.completed = True
-                continue
-            for t in torrents:
-                torrent_path = t.path
-                download.path = str(torrent_path) if torrent_path is not None else None
-                if t.progress is not None and t.progress >= 100:
-                    logger.info(f"下载任务 {download.download_id} 已完成")
-                    download.completed = True
+            if download.download_id:
+                groups.setdefault(download.downloader, {}).setdefault(download.download_id, []).append(download)
+        for downloader, tasks in groups.items():
+            chain = ActionChain()
+            for keys in batched(tasks, 200):
+                if runtime_stop_state.is_workflow_stopped(workflow_id):
+                    return context
+                rows = chain.list_torrents(hashs=list(keys), downloader=downloader)
+                if len(keys) > 1 and (rows is None or any(not getattr(row, "hash", None) for row in rows)):
+                    # 旧插件可能不支持批量关联，回到原来的逐任务查询。
+                    for key in keys:
+                        if runtime_stop_state.is_workflow_stopped(workflow_id):
+                            return context
+                        single = chain.list_torrents(hashs=[key], downloader=downloader)
+                        self._apply_batch(tasks, (key,), single or [])
                 else:
-                    logger.info(f"下载任务 {download.download_id} 未完成")
-                    download.completed = False
-        if all([d.completed for d in self._downloads]):
+                    self._apply_batch(tasks, keys, rows or [])
+        if all(d.completed for d in self._downloads):
             self.job_done("下载任务已全部完成")
         return context
+
+    @staticmethod
+    def _apply_batch(tasks: dict[str, list[DownloadTask]], keys: tuple[str, ...], rows: list[Any]) -> None:
+        """
+        按实例内的哈希关联乱序响应。保留单任务旧插件的无哈希响应与原有缺失任务完成语义。
+        """
+        matched = {}
+        for row in rows:
+            key = keys[0] if len(keys) == 1 else getattr(row, "hash", None)
+            if key:
+                matched[key.casefold()] = row
+        for key in keys:
+            row = matched.get(key.casefold())
+            for task in tasks[key]:
+                if row is not None:
+                    task.path = str(row.path) if row.path is not None else None
+                task.completed = row is None or (row.progress is not None and row.progress >= 100)

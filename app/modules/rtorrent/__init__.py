@@ -2,6 +2,7 @@
 rTorrent 下载模块，负责实例路由、任务投影与下载文件选择。
 """
 
+from functools import partial
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple, Union, cast
 
@@ -583,6 +584,19 @@ class RtorrentModule(_DownloaderModuleBase[Rtorrent]):
                 else "",
             )
 
+        def project(name: Optional[str], server: Rtorrent, torrent_info: TorrentData) -> list[DownloaderTorrent]:
+            """
+            单条检查整理标签与文件完整性，原始下载器任务不进入结果集合。
+            """
+            tags = torrent_info.get("tags") or ""
+            tag_list = [t.strip() for t in tags.split(",") if t.strip()]
+            if "已整理" in tag_list:
+                return []
+            return self._admit_transfer_torrent(
+                server, __build_torrent(name, torrent_info),
+                save_path=torrent_info.get("save_path"), content_path=__get_torrent_path(torrent_info),
+            )
+
         if hashs:
             for name, server in servers.items():
                 torrents, _ = (
@@ -595,29 +609,11 @@ class RtorrentModule(_DownloaderModuleBase[Rtorrent]):
                     torrents.clear()
                     del torrents
         elif query_status == TorrentQueryStatus.TRANSFER:
-            # 获取已完成且未整理的
             for name, server in servers.items():
-                torrents = (
-                    server.get_completed_torrents(tags=query_tags, transfer=True) or []
-                )
-                try:
-                    for torrent_info in torrents:
-                        tags = torrent_info.get("tags") or ""
-                        tag_list = [t.strip() for t in tags.split(",") if t.strip()]
-                        if "已整理" in tag_list:
-                            continue
-                        ret_torrents.extend(self._admit_transfer_torrent(
-                            server, __build_torrent(name, torrent_info),
-                            save_path=torrent_info.get("save_path"), content_path=__get_torrent_path(torrent_info),
-                        ))
-                finally:
-                    torrents.clear()
-                    del torrents
+                ret_torrents.extend(self._transfer_tasks(server, query_tags, partial(project, name, server)))
         elif query_status == TorrentQueryStatus.DOWNLOADING:
             for name, server in servers.items():
-                torrents = (
-                    server.get_downloading_torrents(tags=query_tags) or []
-                )
+                torrents = self._downloading_tasks(server, name, query_tags)
                 try:
                     for torrent_info in torrents:
                         ret_torrents.append(__build_torrent(name, torrent_info))

@@ -140,7 +140,7 @@ class Transmission:
         self.trc = self.__login_transmission()
 
     def _query_torrents(self, ids: Optional[TorrentIds], states: list[str], required: set[str],
-                        transfer: bool) -> Iterator[Torrent]:
+                        transfer: bool, *, compact: bool = False) -> Iterator[Torrent]:
         """
         Transmission 无原生分页。按轻量清单选取候选，再按哈希分批读取并复核状态与标签。
         """
@@ -167,9 +167,10 @@ class Transmission:
             del rows, keys
             if not ids:
                 return
+        fields = [key for key in self._trarg if key not in {"trackerList", "trackerStats", "trackers"}] if compact else self._trarg
         if isinstance(ids, (list, tuple)) and ids:
             for part in batched(dict.fromkeys(ids), 500):
-                results = client.get_torrents(ids=list(part), arguments=self._trarg)
+                results = client.get_torrents(ids=list(part), arguments=fields)
                 yield from filter(matches, results)
         else:
             yield from filter(matches, client.get_torrents(ids=ids, arguments=self._trarg))
@@ -203,6 +204,13 @@ class Transmission:
                     continue
                 return [], True
         return [], True
+
+    def iter_transfer(self, tags: str | None) -> Iterator[Torrent]:
+        """
+        先检查轻量状态，再分批获取详情；整理过程无需各 Tracker 的统计和响应内容。
+        """
+        required = {tag.strip() for tag in (tags or "").split(",") if tag.strip()}
+        yield from self._query_torrents(None, ["seeding", "seed pending"], required, True, compact=True)
 
     def get_completed_torrents(self, ids: Optional[TorrentIds] = None,
                                tags: Optional[Union[str, list[str]]] = None, *, transfer: bool = False) -> Optional[List[Torrent]]:

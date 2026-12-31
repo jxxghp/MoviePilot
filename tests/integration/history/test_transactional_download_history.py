@@ -338,6 +338,9 @@ def test_owned_tasks_match_latest_creation_without_claiming_reused_tasks():
     ):
         repository.add(history)
     tasks = [("qb", "shared"), ("tr", "shared"), ("qb", "legacy")]
+    assert repository.owned_task_keys("owner-a", None) == [("qb", "shared")]
+    assert repository.owned_task_keys("owner-a", "tr") == []
+    assert repository.owned_task_keys("", None) == []
     result = repository.get_owned_tasks("owner-a", tasks)
     assert set(result) == {("qb", "shared")} and result[("qb", "shared")].title == "Own"
     assert repository.get_owned_tasks("", tasks) == {}
@@ -429,3 +432,16 @@ def test_download_context_search_uses_template_page_and_literal_keyword(db):
             assert total == 2
 
     asyncio.run(exercise())
+
+
+def test_owned_task_keys_never_truncate_large_accounts():
+    """
+    超过定向上限必须按状态查询，不能只返回账号前二百个可能早已失效的绑定。
+    """
+    with SessionFactory() as session:
+        session.add_all(DownloadTask(downloader="qb" if i < 200 else "tr", download_hash=f"{i:040x}",
+                                     owner_identity="batch-owner") for i in range(201))
+        session.commit()
+    repository = _repository()
+    assert repository.owned_task_keys("batch-owner", None) is None
+    assert len(repository.owned_task_keys("batch-owner", "qb")) == 200

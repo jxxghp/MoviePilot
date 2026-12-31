@@ -75,3 +75,51 @@ def test_download_paths_remain_serializable_text(monkeypatch, path, expected):
     FetchDownloadsAction("downloads").execute(1, {}, context)
     assert context.downloads[0].path == expected
     assert context.model_dump(mode="json")["downloads"][0]["path"] == expected
+
+
+def test_download_batches_resolve_reversed_hashes_within_instance(monkeypatch):
+    """
+    按实例批量查询，响应乱序、不同大小写及重复引用不影响原始任务顺序和进度。
+    """
+    calls = []
+
+    def fetch(hashs, downloader):
+        """
+        同一哈希在不同实例上的下载进度互相独立。
+        """
+        calls.append((downloader, len(hashs)))
+        return [SimpleNamespace(hash=key.upper(), path=key, progress=100 if downloader == "tr" else 20)
+                for key in reversed(hashs)]
+
+    monkeypatch.setattr(downloads_module, "ActionChain", lambda: SimpleNamespace(list_torrents=fetch))
+    monkeypatch.setattr(downloads_module.runtime_stop_state, "is_workflow_stopped", lambda _id: False)
+    keys = [f"a{i}" for i in range(201)] + ["a0"]
+    context = ActionContext(downloads=[DownloadTask(download_id=key, downloader="qb") for key in keys])
+    context.downloads.append(DownloadTask(download_id="a0", downloader="tr"))
+    FetchDownloadsAction("batch").execute(1, {}, context)
+    assert calls == [("qb", 200), ("qb", 1), ("tr", 1)]
+    assert [task.path for task in context.downloads] == keys + ["a0"]
+    assert [task.completed for task in context.downloads] == [False] * len(keys) + [True]
+
+
+@pytest.mark.parametrize("stop", [True, False])
+def test_legacy_batch_without_hash_rechecks_each_task(monkeypatch, stop):
+    """
+    无标识的批量响应必须逐个复核，停止工作流后不再发出单项请求。
+    """
+    calls = []
+
+    def fetch(hashs, downloader):
+        """
+        模拟旧插件只返回首项状态且没有哈希。
+        """
+        calls.append(hashs)
+        return [SimpleNamespace(path=downloader, progress=100 if hashs == ["b"] else 20)]
+
+    monkeypatch.setattr(downloads_module, "ActionChain", lambda: SimpleNamespace(list_torrents=fetch))
+    monkeypatch.setattr(downloads_module.runtime_stop_state, "is_workflow_stopped", lambda _id: stop and len(calls) == 2)
+    context = ActionContext(downloads=[DownloadTask(download_id=key, downloader="qb") for key in ("a", "b")])
+    FetchDownloadsAction("old").execute(1, {}, context)
+    assert calls == [["a", "b"], ["a"]] + ([] if stop else [["b"]])
+    assert not context.downloads[0].completed
+    assert bool(context.downloads[1].completed) is not stop

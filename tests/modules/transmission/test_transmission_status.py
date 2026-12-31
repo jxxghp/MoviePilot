@@ -78,3 +78,19 @@ def test_summary_selects_batches_and_rechecks_changed_labels():
     client.reconnect.assert_called_once()
     client.trc.get_torrents.side_effect = [tasks]
     assert client.get_completed_torrents(tags="missing", transfer=True) == []
+
+
+def test_transfer_projects_compact_details_per_batch():
+    """
+    第一条任务交付时不能读取第二批，整理不要求 Tracker 列表，公开列表字段保持不变。
+    """
+    tasks = [SimpleNamespace(hash_string=str(i), labels=["mp"], status=Status.SEEDING) for i in range(501)]
+    client = Transmission.__new__(Transmission)
+    client.trc = MagicMock()
+    client.trc.get_torrents.side_effect = [tasks, tasks[:500], tasks[500:]]
+    rows = client.iter_transfer("mp")
+    assert next(rows) is tasks[0]
+    assert client.trc.get_torrents.call_count == 2
+    assert "trackerStats" not in client.trc.get_torrents.call_args.kwargs["arguments"]
+    assert "trackerStats" in client._trarg
+    assert list(rows) == tasks[1:]
