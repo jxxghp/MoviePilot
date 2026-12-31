@@ -388,6 +388,7 @@ def test_card_poster_dimensions_and_revision(tmp_path, monkeypatch):
     from PIL import Image
 
     root = tmp_path.resolve()
+    monkeypatch.setattr(files.artwork_cache, "get_runtime_setting", lambda _: root)
     folder = files.LocalFolder(id="test", name="海报", root=root)
     source = root / "poster.jpg"
     image = Image.effect_noise((1400, 2100), 45).convert("RGB")
@@ -449,3 +450,56 @@ def test_smb_render_rechecks_identity_and_revision(video, monkeypatch):
         files.render(path, 12, "720", remote=directory)
     files.render(path, 12, "720", remote=directory)
     assert process.call_count == 7
+
+
+def test_warm_artwork_after_directory_commit(tmp_path, monkeypatch):
+    """
+    在已落盘的清单上预热，重启后只读磁盘缩略图，损坏、配置变化和停止都可安全处理。
+
+    :param tmp_path: 隔离的配置及图片目录
+    :param monkeypatch: 注入缓存根路径和解码计数器
+    """
+    from io import BytesIO
+
+    from PIL import Image
+
+    root = tmp_path.resolve() / "media"
+    root.mkdir()
+    monkeypatch.setattr(files, "get_runtime_setting", lambda _: tmp_path)
+    monkeypatch.setattr(files.artwork_cache, "get_runtime_setting", lambda _: tmp_path)
+    folder = files.LocalFolder(id="warm", name="电影", root=root)
+    config = tmp_path / "media-libraries.json"
+    config.write_text(json.dumps([dict(id="warm", name="电影", root=str(root))]))
+    revision, _ = files._read_settings(config)
+    path = root / "Film-poster.jpg"
+    Image.effect_noise((1400, 2100), 45).convert("RGB").save(path, quality=95)
+    tree = files._DirectoryTree(root)
+    tree.refresh(calibrate=True)
+    manifest = tree.checkpoint()
+    assert files.warm_artwork(folder, manifest, revision, lambda: True) == 0
+    assert files.warm_artwork(folder, manifest, "outdated", lambda: False) == 0
+    assert files.warm_artwork(folder, manifest, revision, lambda: False) == 3
+    assert files.warm_artwork(folder, manifest, revision, lambda: False) == 0
+    resize = Mock(wraps=files._resize_poster)
+    monkeypatch.setattr(files, "_resize_poster", resize)
+    for width in (512, 768, 1280):
+        result = files.poster_image(folder, path, width)
+        assert Image.open(BytesIO(result)).width == width
+    resize.assert_not_called()
+    monkeypatch.setattr(files, "_artwork_cache", files._RenderedMedia())
+    for cached in (tmp_path / "cache/local-artwork").rglob("*.thumb"):
+        cached.write_bytes(b"broken")
+    assert files.poster_image(folder, path, 768)
+    resize.assert_called_once()
+
+
+def test_artwork_cache_budget(tmp_path, monkeypatch):
+    """预热不驱逐现有图片，前台新图在分区预算内置换旧图。"""
+    cache = files.artwork_cache
+    monkeypatch.setattr(cache, "_BUCKET_BYTES", 100)
+    old, new = tmp_path / "old.thumb", tmp_path / "new.thumb"
+    assert cache.save(old, b"a" * 40, warm=True)
+    assert not cache.save(new, b"b" * 40, warm=True)
+    assert cache.read(old) == b"a" * 40
+    assert cache.save(new, b"b" * 40, warm=False)
+    assert not old.exists() and cache.read(new) == b"b" * 40

@@ -3,7 +3,9 @@
 """
 
 from collections.abc import Callable, Iterator
+from contextvars import Context
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from pydantic import TypeAdapter
@@ -31,6 +33,8 @@ from app.application.mediaserver import (
 from app.application.storage import scan_storage_accounts
 from app.domain.meta import customization, releasegroup, variant, words
 from app.domain.meta.runtime import configure_recognition_runtime, get_audio_extensions, get_media_extensions
+from app.runtime.log import logger
+from app.runtime.thread import ThreadHelper
 from app.runtime.settings import configure_runtime_setting_provider, get_runtime_setting
 from app.runtime.workers.manager import WorkerSpec
 from app.schemas.file import FileItem
@@ -130,6 +134,51 @@ def _accounts(scope: MediaLibraryScope) -> tuple[dict[str, StorageConf], dict[st
     return accounts, proxies
 
 
+_artwork_lock = Lock()
+_artwork_pending: dict[str, tuple[locallibrary.LocalFolder, dict[str, Any], str]] = {}
+_artwork_active = False
+
+
+def _warm_published() -> None:
+    """串行消费最新发布的分库清单，避免后台任务保留请求上下文或索引工作集。"""
+    global _artwork_active
+    while True:
+        with _artwork_lock:
+            if not _artwork_pending or is_local_scan_stopped():
+                _artwork_pending.clear()
+                _artwork_active = False
+                return
+            key = next(iter(_artwork_pending))
+            folder, manifest, revision = _artwork_pending.pop(key)
+
+        def stopped() -> bool:
+            """新一代已发布时放弃旧清单中尚未处理的图片。"""
+            with _artwork_lock:
+                return key in _artwork_pending or is_local_scan_stopped()
+
+        try:
+            locallibrary.warm_artwork(folder, manifest, revision, stopped)
+        except Exception as exc:
+            logger.debug("跳过不可用的本地媒体缩略图清单：%s", type(exc).__name__)
+
+
+def _queue_artwork(folders: list[locallibrary.LocalFolder], receipts: dict[str, Any], revision: str) -> None:
+    """仅在索引成功提交后调度缩略图生成，线程池关闭不改变本次索引结果。"""
+    global _artwork_active
+    with _artwork_lock:
+        for folder in folders:
+            if folder.id in receipts:
+                _artwork_pending[folder.id] = folder, receipts[folder.id]["directories"], revision
+        if _artwork_active or not _artwork_pending:
+            return
+        _artwork_active = True
+        try:
+            Context().run(ThreadHelper().submit, _warm_published)
+        except RuntimeError:
+            _artwork_pending.clear()
+            _artwork_active = False
+
+
 def execute_local_index(scope: MediaLibraryScope, repository: MediaServerRepository, expected: dict[str, str],
                         progress: Callable[..., None]) -> tuple[int, int, int]:
     """
@@ -178,6 +227,7 @@ def execute_local_index(scope: MediaLibraryScope, repository: MediaServerReposit
                 incremental=result.incremental, before_commit=check_commit,
             )
         catalog.publish_scan(receipts)
+        _queue_artwork(catalog.folders, receipts, catalog.revision)
         return changed, removed, result.skipped
 
 

@@ -31,6 +31,7 @@ from lxml import etree
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, computed_field
 from pydantic_core import from_json, to_json
 
+from app.adapters.cache import artwork as artwork_cache
 from app.adapters.cache.localmedia import IndexCache, LiveIndexCache
 from app.adapters.system.mediainput import smb_input
 from app.adapters.system.readonlystorage import (
@@ -724,7 +725,7 @@ def _share_revision(directory: StorageDirectory, item: FileItem) -> tuple[object
     if directory.kind != "smb" or not item.modify_time_ns or not item.change_time_ns or not item.size:
         return None
     account = storage_account(directory.storage, directory.kind)
-    return directory.storage, directory.root, identity(account.model_dump_json()), _file_stamp(item)
+    return directory.storage, str(directory.root), identity(account.model_dump_json()), _file_stamp(item)
 
 
 def _resize_poster(data: bytes, width: int) -> bytes:
@@ -751,9 +752,47 @@ def _resize_poster(data: bytes, width: int) -> bytes:
         return data
 
 
+def _poster_key(folder: LocalFolder, path: Path, revision: tuple[object, ...]) -> str:
+    """使用分库根、相对路径及文件版本生成本机缓存键，避免同名媒体串图。"""
+    return identity(folder.root_key(), str(path.relative_to(folder.root)), revision)
+
+
+def _poster_source(folder: LocalFolder, path: Path) -> tuple[tuple[object, ...], Callable[[], bytes]] | None:
+    """每次取图先复核源文件身份。只有缓存未命中时才打开文件，并检查读取期间的变化。"""
+    remote = folder.remote
+    if remote:
+        if remote.kind != "smb":
+            return None
+        item = remote.get(path)
+        shared = _share_revision(remote, item)
+        if not shared or not 128 * 1024 <= (item.size or 0) <= _COVER_BYTES:
+            return None
+
+        def read_shared() -> bytes:
+            """一次读取所有档位共用的共享源文件。"""
+            data = remote.read_small(item, item.size or 0)
+            return data if _share_revision(remote, remote.get(path)) == shared else b""
+
+        return shared, read_shared
+    if not contained(folder.root, path):
+        return None
+    info = path.stat()
+    if not 128 * 1024 <= info.st_size <= _COVER_BYTES:
+        return None
+    stamp = _stamp(info)
+
+    def read_local() -> bytes:
+        """读取本地普通文件并比对实际句柄版本。"""
+        with path.open("rb") as handle:
+            data = handle.read(info.st_size + 1)
+            return data if len(data) == info.st_size and _stamp(os.fstat(handle.fileno())) == stamp else b""
+
+    return stamp, read_local
+
+
 def poster_image(folder: LocalFolder, path: Path, width: int) -> bytes | None:
     """
-    卡片显式请求缩略图时核对当前文件。原画和不支持的存储仍由调用方走流式响应。
+    先查当前源版本的本机缩略图，未就绪时按需补齐；无收益时由调用方直接流式返回原图。
 
     :param folder: 当前成员已授权的图片分库
     :param path: 从卡片索引解析的图片路径
@@ -762,47 +801,34 @@ def poster_image(folder: LocalFolder, path: Path, width: int) -> bytes | None:
     """
     if width not in (512, 768, 1280) or path.suffix.lower() not in (".jpg", ".jpeg"):
         return None
-    remote = folder.remote
-    if remote and remote.kind != "smb":
-        return None
-    if not _artwork_slots.acquire(blocking=False):
-        return None
     try:
-        if remote:
-            item = remote.get(path)
-            size = item.size or 0
-            revision = _share_revision(remote, item)
-        else:
-            if not contained(folder.root, path):
-                return None
-            info = path.stat()
-            size = info.st_size
-            revision = _stamp(info)
-        if not revision or not 128 * 1024 <= size <= _COVER_BYTES:
+        source = _poster_source(folder, path)
+        if not source:
             return None
+        revision, read = source
+        key = _poster_key(folder, path, revision)
+        target = artwork_cache.location(key, width)
 
         def load() -> bytes:
-            """
-            限长读取并再次确认文件版本，避免将更新中的数据缓存到旧版本。
-            """
-            if remote:
-                data = remote.read_small(item, size)
-                if _share_revision(remote, remote.get(path)) != revision:
-                    return b""
-            else:
-                with path.open("rb") as handle:
-                    data = handle.read(size + 1)
-                    if len(data) != size or _stamp(os.fstat(handle.fileno())) != revision:
-                        return b""
-            if not data.startswith(bytes.fromhex("ffd8ff")):
+            """磁盘命中不占用解码名额，繁忙时不阻塞原图。"""
+            cached = artwork_cache.read(target)
+            if cached is not None:
+                return cached
+            if not _artwork_slots.acquire(blocking=False):
                 return b""
-            return _resize_poster(data, width)
+            try:
+                data = read()
+                if not data.startswith(bytes.fromhex("ffd8ff")):
+                    return b""
+                resized = _resize_poster(data, width)
+                artwork_cache.save(target, resized if resized is not data else b"", warm=False)
+                return resized
+            finally:
+                _artwork_slots.release()
 
-        return _artwork_cache.run((folder.root_key(), path, revision, width), load) or None
+        return _artwork_cache.run((key, width), load) or None
     except (OSError, ValueError):
         return None
-    finally:
-        _artwork_slots.release()
 
 
 def _directory_entries(directory: Path, stamp: _Stamp, items: Iterable[FileItem], *,
@@ -2049,6 +2075,71 @@ def verified_tree(folder: LocalFolder, directories: dict[str, Any]) -> FolderTre
     if not candidate.confirmed() or not candidate.readable():
         raise OSError("媒体库根目录已变化")
     return candidate
+
+
+def warm_artwork(folder: LocalFolder, manifest: dict[str, Any], revision: str, stopped: Callable[[], bool]) -> int:
+    """
+    从已提交清单预热海报和剧照。单独的读者不占用在线目录锁，也不再列举共享目录。
+
+    :param folder: 本次成功发布的分库
+    :param manifest: 只包含已提交目录位置和摘要的回执
+    :param revision: 发布时生效的配置版本
+    :param stopped: 宿主退出或批次过期信号
+    :return: 已生成的有效缩略图数量
+    """
+    remote = folder.remote
+    if remote and remote.kind != "smb":
+        return 0
+    tree = StorageTree(remote) if remote else _DirectoryTree(folder.root)
+    tree.resume(manifest, pending=False)
+    account = identity(storage_account(remote.storage, remote.kind).model_dump_json()) if remote else ""
+    config = library_config_path() / "media-libraries.json"
+    generated = 0
+    full: set[Path] = set()
+    for directory, entry in tree.publication_directories():
+        if stopped():
+            break
+        for name, stamp in entry.sidecars.items():
+            path = directory / name
+            if (path.suffix.lower() not in (".jpg", ".jpeg") or not 128 * 1024 <= stamp[-1] <= _COVER_BYTES
+                    or not path.is_relative_to(folder.root) or path.name != name or ".." in path.parts):
+                continue
+            stem = path.stem.lower()
+            if stem.endswith(("-thumb", "-fanart", "-backdrop")) or stem in ("backdrop", "fanart", "thumb"):
+                widths = (1280, 768)
+            elif stem.endswith("-poster") or stem in ("poster", "cover", "folder"):
+                widths = (768, 512, 1280)
+            else:
+                continue
+            expected = (remote.storage, str(remote.root), account, stamp) if remote else stamp
+            key = _poster_key(folder, path, expected)
+            targets = {width: artwork_cache.location(key, width) for width in widths}
+            missing = {w: p for w, p in targets.items() if p.parent not in full and not p.is_file()}
+            if not missing:
+                continue
+            if stopped() or _read_settings(config)[0] != revision:
+                return generated
+            try:
+                source = _poster_source(folder, path)
+                if not source or source[0] != expected:
+                    continue
+                data = source[1]()
+                if not data.startswith(bytes.fromhex("ffd8ff")):
+                    continue
+                for width, target in missing.items():
+                    if stopped():
+                        return generated
+                    with _artwork_slots:
+                        resized = _resize_poster(data, width)
+                    if not artwork_cache.save(target, resized if resized is not data else b"", warm=True):
+                        full.add(target.parent)
+                    elif resized is not data:
+                        generated += 1
+                # 单个后台任务让出处理时间，前台始终有独立的解码名额。
+                time.sleep(0.05)
+            except (OSError, ValueError):
+                continue
+    return generated
 
 
 def inventory(root: Path) -> tuple[Path, ...]:
