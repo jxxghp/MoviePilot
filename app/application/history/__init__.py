@@ -372,6 +372,16 @@ class DownloadHistoryQueryPort(Protocol):
         """
         ...
 
+    def owned_task_keys(self, owner_identity: str, downloader: str | None) -> list[tuple[str, str]] | None:
+        """
+        只读绑定表的实例和哈希。超过一次定向查询的上限时返回 None，保留按下载状态查询。
+
+        :param owner_identity: 已认证的稳定账号身份
+        :param downloader: 可选的下载器名称
+        :return: 小规模候选键，空列表表示没有绑定
+        """
+        ...
+
     def get_owned_tasks(
         self, owner_identity: str, tasks: list[tuple[str, str]],
     ) -> dict[tuple[str, str], DownloadHistorySnapshot | None]:

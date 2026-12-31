@@ -24,6 +24,7 @@ from app.schemas.plugin import (
     PluginSourceInstallRequest,
     PluginSourceOptions,
 )
+from app.schemas.pluginmarket import PluginMarketPage, PluginMarketQuery
 from app.startup.initializers import plugins as plugins_initializer
 
 REPO_URL = "https://github.com/example/moviepilot-plugins"
@@ -759,6 +760,48 @@ async def test_agent_install_uses_application_gateway(
     )
 
 
+async def _assert_market_snapshot_scope(monkeypatch, catalog, store) -> None:
+    """
+    从启动时装配的查询服务验证快照只在相同安装版本、来源和权限下复用。
+    """
+    plugin = SimpleNamespace(plugin_version="1.0")
+    identity = SimpleNamespace(normalized_plugin_id="demo", revision=1, trusted_source_key=REPO_URL)
+    access = SimpleNamespace(auth_level=1)
+    config = Mock()
+    config.get.return_value = ["Demo"]
+    monkeypatch.setattr(plugins_initializer, "get_configured_system_config", lambda: config)
+    monkeypatch.setattr(plugins_initializer, "SitesHelper", lambda: access)
+    plugins_initializer.get_plugin_manager().plugins = {"Demo": plugin}
+    identities = AsyncMock(return_value=[identity])
+    plugins_initializer.get_plugin_persistence().list_identities = identities
+    store.refreshed_at.return_value = None
+    store.page.return_value = PluginMarketPage(revision="v", items=[], total=0)
+    catalog.query = AsyncMock(return_value=[])
+    metrics = AsyncMock()
+    metrics.statistic.return_value = {}
+    metrics.ratings.return_value = {}
+
+    async def read_scope():
+        """
+        通过真实分页入口读取持久化查询使用的范围，确保写入与查询一致。
+        """
+        await catalog.market_page(PluginMarketQuery(), metrics)
+        scope = store.refreshed_at.await_args.args[0]
+        assert store.publish.await_args.args[0] == store.page.await_args.args[0] == scope
+        return scope
+
+    original = await read_scope()
+    assert await read_scope() == original
+    identities.assert_awaited_with(["Demo"])
+    plugin.plugin_version = "2.0"
+    upgraded = await read_scope()
+    identity.trusted_source_key = "https://github.com/example/other"
+    rebound = await read_scope()
+    access.auth_level = 0
+    restricted = await read_scope()
+    assert len({original, upgraded, rebound, restricted}) == 4
+
+
 def test_startup_composition_configures_external_helper_gateway(monkeypatch) -> None:
     """
     启动组合根必须装配独立 owner，并向公开 Helper 发布同一 Gateway。
@@ -867,7 +910,13 @@ def test_startup_composition_configures_external_helper_gateway(monkeypatch) -> 
         raising=False,
     )
 
+    catalog_provider = Mock()
+    store = AsyncMock()
+    monkeypatch.setattr(plugins_initializer, "configure_plugin_catalog_query", catalog_provider)
+    monkeypatch.setattr(plugins_initializer, "PluginMarketStore", lambda _oper: store)
     plugins_initializer.configure_plugin_services()
+    with monkeypatch.context() as scoped:
+        asyncio.run(_assert_market_snapshot_scope(scoped, catalog_provider.call_args.args[0], store))
 
     manager = plugins_initializer.get_plugin_manager()
     manager.reload_plugin_tree.return_value = PluginRuntimeStatus.ACTIVE

@@ -5,6 +5,7 @@ Qbittorrent 下载模块，负责实例路由、任务投影与下载文件选�
 from __future__ import annotations
 
 import time
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
@@ -188,29 +189,16 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
             )
 
             if not state:
-                # 查询所有下载器的种子
-                torrents, error = server.get_torrents()
+                torrent_hash, error = self._find_rejected_task(server, expected_hashes, tag)
                 if error:
                     return None, None, None, "无法连接qbittorrent下载器"
-                if torrents:
-                    try:
-                        for torrent in torrents:
-                            candidate_hashes = {
-                                str(torrent.get(key) or "").lower()
-                                for key in ("hash", "infohash_v1", "infohash_v2")
-                            }
-                            if expected_hashes.intersection(candidate_hashes):
-                                torrent_hash = torrent.get("hash")
-                                temporary_tag_cleaned = server.delete_torrents_tag(torrent_hash, tag)
-                                logger.warn(f"下载器中已存在该种子任务：{torrent_hash} - {torrent.get('name')}")
-                                return self._finish_existing_task(
-                                    server, torrent_hash, episodes, custom_words,
-                                    downloader, episode_selection, confirmed_selection,
-                                    user_specified=user_specified,
-                                )
-                    finally:
-                        torrents.clear()
-                        del torrents
+                if torrent_hash:
+                    temporary_tag_cleaned = server.delete_torrents_tag(torrent_hash, tag)
+                    logger.warn(f"下载器中已存在该种子任务：{torrent_hash}")
+                    return self._finish_existing_task(
+                        server, torrent_hash, episodes, custom_words, downloader, episode_selection, confirmed_selection,
+                        user_specified=user_specified,
+                    )
                 return None, None, None, f"添加种子任务失败：{torrent_desc}"
             else:
                 result, torrent_hash, temporary_tag_cleaned = self._finish_added_task(
@@ -310,6 +298,26 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
             if expected_hashes.intersection(candidate_hashes):
                 return torrent
         return None
+
+    def _find_rejected_task(self, server: Qbittorrent, expected: frozenset[str],
+                            tag: str) -> tuple[str | None, bool]:
+        """
+        拒绝添加时优先按实际哈希定位。没有可靠身份只核对连接，不接管任务。
+        v2 别名未被主键查询命中时才逐页核对，命中即可停止。
+        """
+        if not expected:
+            _, error = server.get_torrents(tags=tag)
+            return None, error
+        rows, error = server.get_torrents(ids=list(expected))
+        if error:
+            return None, True
+        try:
+            candidates = (server.iter_torrents() if not rows and any(len(key) == 64 for key in expected) else rows)
+            match = self._match_torrent_by_hashes(candidates, expected)
+            return (match.get("hash") if match else None), False
+        except Exception as exc:
+            logger.warning(f"查询已有种子失败：{exc}")
+            return None, True
 
     def _locate_added_task_by_hashes(
             self, server: Qbittorrent, tag: str, expected_hashes: frozenset[str],
@@ -753,6 +761,18 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
                 ) if dlspeed > 0 else '',
             )
 
+        def project(name: Optional[str], server: Qbittorrent, torrent_info: TorrentDictionary) -> list[DownloaderTorrent]:
+            """
+            单条检查整理标签与文件完整性，原始下载器任务不进入结果集合。
+            """
+            tags = torrent_info.get("tags") or []
+            if "已整理" in tags:
+                return []
+            return self._admit_transfer_torrent(
+                server, __build_torrent(name, torrent_info),
+                save_path=torrent_info.get('save_path'), content_path=__get_torrent_path(torrent_info),
+            )
+
         if hashs:
             for name, server in servers.items():
                 torrents, _ = server.get_torrents(ids=hashs, tags=query_tags) or []
@@ -763,24 +783,11 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
                     torrents.clear()
                     del torrents
         elif query_status == TorrentQueryStatus.TRANSFER:
-            # 获取已完成且未整理的
             for name, server in servers.items():
-                torrents = server.get_completed_torrents(tags=query_tags, transfer=True) or []
-                try:
-                    for torrent_info in torrents:
-                        tags = torrent_info.get("tags") or []
-                        if "已整理" in tags:
-                            continue
-                        ret_torrents.extend(self._admit_transfer_torrent(
-                            server, __build_torrent(name, torrent_info),
-                            save_path=torrent_info.get('save_path'), content_path=__get_torrent_path(torrent_info),
-                        ))
-                finally:
-                    torrents.clear()
-                    del torrents
+                ret_torrents.extend(self._transfer_tasks(server, query_tags, partial(project, name, server)))
         elif query_status == TorrentQueryStatus.DOWNLOADING:
             for name, server in servers.items():
-                torrents = server.get_downloading_torrents(tags=query_tags) or []
+                torrents = self._downloading_tasks(server, name, query_tags)
                 try:
                     for torrent_info in torrents:
                         ret_torrents.append(__build_torrent(name, torrent_info))

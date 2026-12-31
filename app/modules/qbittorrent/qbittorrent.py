@@ -81,6 +81,7 @@ class Qbittorrent:
         self._sequentail = sequentail
         self._first_last_piece = first_last_piece
         self._incomplete_files_ext = incomplete_files_ext
+        self._tag_client = None
         self.qbc = self.__login_qbittorrent()
 
     @staticmethod
@@ -246,6 +247,7 @@ class Qbittorrent:
         """
         按当前连接配置重建客户端；失败时保留未连接状态。
         """
+        self._tag_client = None
         self.qbc = self.__login_qbittorrent()
 
     def __login_qbittorrent(self) -> Optional[Client]:
@@ -294,7 +296,8 @@ class Qbittorrent:
             logger.error(f"qbittorrent 连接出错：{str(err)}")
             return None
 
-    def _query_pages(self, ids: str | list[str] | None, status: str | None) -> Iterator[TorrentDictionary]:
+    def _query_pages(self, ids: str | list[str] | None, status: str | None,
+                     tag: str | None = None) -> Iterator[TorrentDictionary]:
         """
         定向查询分批传递哈希。全量查询相邻页重叠一个任务，检查页边界和重复哈希。
         """
@@ -307,11 +310,12 @@ class Qbittorrent:
                 for part in batched(dict.fromkeys(ids), 200):
                     yield from self.qbc.torrents_info(torrent_hashes=list(part), status_filter=status)
             return
+        options: dict[str, Any] = {"tag": tag} if tag else {}
         offset = 0
         last = None
         seen: set[str] = set()
         while True:
-            page = self.qbc.torrents_info(torrent_hashes=ids, status_filter=status, limit=500, offset=offset)
+            page = self.qbc.torrents_info(torrent_hashes=ids, status_filter=status, limit=500, offset=offset, **options)
             if offset and (not page or page[0].get("hash") != last):
                 raise _PageChanged
             for index, item in enumerate(page):
@@ -327,20 +331,34 @@ class Qbittorrent:
                 return
             offset += 499
 
-    def _filtered(self, ids: str | list[str] | None, status: str | None,
-                  tags: str | list[str] | None, transfer: bool) -> list[TorrentDictionary]:
+    def _native_tag(self, required: set[str]) -> str | None:
         """
-        每页先按标签排除无关任务，避免保存已整理种子的完整 SDK 对象。
+        原生接口只支持一个标签，选择一个必要条件下推，其余条件仍逐条复核。
+        旧版 Web API 或探测失败继续本地匹配，重连后重新探测。
+        """
+        if not required or not self.qbc or "" in required:
+            return None
+        if getattr(self, "_tag_client", None) is not self.qbc:
+            try:
+                self._tag_supported = Version(str(self.qbc.app_web_api_version())) >= Version("2.8.3")
+            except Exception:
+                return None
+            self._tag_client = self.qbc
+        return min(required) if self._tag_supported else None
+
+    def iter_torrents(self, ids: str | list[str] | None = None, status: str | None = None,
+                      tags: str | list[str] | None = None, *, transfer: bool = False) -> Iterator[TorrentDictionary]:
+        """
+        按页筛选，只读查找允许提前停止。完整查询必须先耗尽迭代器再公开结果，避免发布半页数据。
         """
         required = set(tags or []) if not isinstance(tags, str) else {t.strip() for t in tags.split(",") if t.strip()}
-        results = []
-        for item in self._query_pages(ids, status):
+        native = self._native_tag(required) if not ids else None
+        for item in self._query_pages(ids, status, native):
             labels = item.get("tags") or ""
             if transfer and "已整理" in labels:
                 continue
             if not required or required.issubset(tag.strip() for tag in labels.split(",")):
-                results.append(item)
-        return results
+                yield item
 
     def get_torrents(self, ids: Optional[Union[str, list[str]]] = None,
                      status: Optional[str] = None,
@@ -357,10 +375,10 @@ class Qbittorrent:
             return [], True
         try:
             try:
-                return self._filtered(ids, status, tags, transfer), False
+                return list(self.iter_torrents(ids, status, tags, transfer=transfer)), False
             except _PageChanged:
                 pass
-            return self._filtered(ids, status, tags, transfer), False
+            return list(self.iter_torrents(ids, status, tags, transfer=transfer)), False
         except Exception as err:
             logger.error(f"获取种子列表出错：{str(err)}")
             return [], True
@@ -381,31 +399,42 @@ class Qbittorrent:
         torrents, error = self.get_torrents(status="completed", ids=ids, tags=tags, transfer=transfer)
         if error:
             return None
-        ret_torrents = []
-        for torrent in torrents or []:
-            state = str(torrent.get("state") or "").strip().lower()
-            progress = torrent.get("progress") or 0
-            amount_left = torrent.get("amount_left") or 0
-            if (
-                    progress >= 1
-                    and amount_left <= 0
-                    and state not in {
-                        "allocating",
-                        "checkingdl",
-                        "checkingup",
-                        "downloading",
-                        "error",
-                        "forceddl",
-                        "missingfiles",
-                        "metadl",
-                        "moving",
-                        "queueddl",
-                        "stalleddl",
-                        "unknown",
-                    }
-            ):
-                ret_torrents.append(torrent)
-        return ret_torrents
+        return [torrent for torrent in torrents if self._ready(torrent)]
+
+    @staticmethod
+    def _ready(torrent: TorrentDictionary) -> bool:
+        """
+        完成状态还须排除校验、移动、错误与剩余数据，供列表与逐页整理共用。
+        """
+        state = str(torrent.get("state") or "").strip().lower()
+        progress = torrent.get("progress") or 0
+        amount_left = torrent.get("amount_left") or 0
+        return (
+            progress >= 1
+            and amount_left <= 0
+            and state not in {
+                "allocating",
+                "checkingdl",
+                "checkingup",
+                "downloading",
+                "error",
+                "forceddl",
+                "missingfiles",
+                "metadl",
+                "moving",
+                "queueddl",
+                "stalleddl",
+                "unknown",
+            }
+        )
+
+    def iter_transfer(self, tags: str | None) -> Iterator[TorrentDictionary]:
+        """
+        每页完成标签及状态检查后再交给模块，当前任务投影完成即可释放 SDK 对象。
+        """
+        for row in self.iter_torrents(status="completed", tags=tags, transfer=True):
+            if self._ready(row):
+                yield row
 
     def get_downloading_torrents(self, ids: Optional[Union[str, list[str]]] = None,
                                  tags: Optional[Union[str, list[str]]] = None) -> Optional[List[TorrentDictionary]]:
@@ -549,14 +578,9 @@ class Qbittorrent:
         :return: 首个匹配任务的哈希；未找到或查询失败时返回 None
         """
         try:
-            torrents, _ = self.get_torrents(status=status, tags=tags)
+            return next((item.get("hash") for item in self.iter_torrents(status=status, tags=tags)), None)
         except Exception as err:
             logger.error(f"获取种子列表出错：{str(err)}")
-            return None
-        if torrents:
-            torrent_id: Optional[str] = torrents[0].get("hash")
-            return torrent_id
-        else:
             return None
 
     def get_torrent_id_by_tag(self, tags: Union[str, list[str]],

@@ -1005,8 +1005,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 12124,
-  "edge_sha256": "7033af7b863239f650acbd50fccbfbc111db2f8c74acfdf49fcd55ac93494593",
+  "edge_count": 12126,
+  "edge_sha256": "87f5ca10ba51e85797a52dcf6f67044a9be6938bd2c7400b11c8315f7496211b",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -8644,6 +8644,9 @@
     "app.modules._base.channel -> app.schemas.channel",
     "app.modules._base.channel -> app.schemas.common",
     "app.modules._base.channel -> app.schemas.message",
+    "app.modules._base.downloader -> app.application",
+    "app.modules._base.downloader -> app.application.download",
+    "app.modules._base.downloader -> app.application.download.tasks",
     "app.modules._base.downloader -> app.domain",
     "app.modules._base.downloader -> app.domain.torrent",
     "app.modules._base.downloader -> app.modules",
@@ -12979,7 +12982,6 @@
     "app.workflow.actions.add_subscribe -> app.workflow",
     "app.workflow.actions.add_subscribe -> app.workflow.actions",
     "app.workflow.actions.fetch_downloads -> app.runtime",
-    "app.workflow.actions.fetch_downloads -> app.runtime.log",
     "app.workflow.actions.fetch_downloads -> app.runtime.stop",
     "app.workflow.actions.fetch_downloads -> app.schemas",
     "app.workflow.actions.fetch_downloads -> app.schemas.download",

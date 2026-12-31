@@ -172,6 +172,8 @@ def _load_transmission_module():
     """
     隔离下载器客户端与宿主依赖，加载真实 Transmission 模块。
     """
+    from app.modules._base.downloader import _DownloaderModuleBase as RealDownloaderBase
+
     repo_root = Path(__file__).resolve().parents[3]
 
     app_module = types.ModuleType("app")
@@ -232,6 +234,9 @@ def _load_transmission_module():
         """
         隔离测试用的下载器模块基类桩，与 app.modules._base 行为对齐。
         """
+
+        _transfer_tasks = staticmethod(RealDownloaderBase._transfer_tasks)
+        _downloading_tasks = staticmethod(RealDownloaderBase._downloading_tasks)
 
         def _get_torrent_info(self, content):
             """
