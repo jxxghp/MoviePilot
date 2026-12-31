@@ -406,3 +406,46 @@ def test_card_poster_dimensions_and_revision(tmp_path, monkeypatch):
     assert files.poster_image(folder, source, 22) is None
     source.write_bytes(b"small")
     assert files.poster_image(folder, source, 768) is None
+
+
+def test_smb_render_rechecks_identity_and_revision(video, monkeypatch):
+    """
+    相同共享分片可共享，并重新核对实例、版本、范围和可读性，转码过程中变更不得写入缓存。
+
+    :param video: 视频路径和隔离命令桩
+    :param monkeypatch: 模拟按次查询的存储和转换器
+    """
+    from app.adapters.system import readonlystorage
+    from app.schemas.file import FileItem
+    from app.schemas.system import StorageConf
+
+    path, _ = video
+    account = StorageConf(id="nas", type="smb", config={"share": "A"})
+    directory = readonlystorage.StorageDirectory("nas", "smb", path.parent)
+    item = FileItem(storage="nas", type="file", name=path.name, path=str(path), size=900,
+                    modify_time_ns=50, change_time_ns=10)
+    reader = Mock()
+    reader.get_file_item_strict.return_value = item
+    monkeypatch.setattr(readonlystorage, "_accounts", lambda: [account])
+    monkeypatch.setattr(readonlystorage, "_reader", lambda: reader)
+    monkeypatch.setattr(files, "_rendered_media", files._RenderedMedia())
+    process = Mock(return_value=b"content")
+    monkeypatch.setattr(files, "_render_process", process)
+    for _ in range(2):
+        assert files.render(path, 0, "720", remote=directory) == b"content"
+    assert process.call_count == 1
+    files.render(path, 0, "480", remote=directory)
+    files.render(path, 6, "720", remote=directory)
+    item.change_time_ns = 11
+    files.render(path, 0, "720", remote=directory)
+    account.config = {"share": "B"}
+    files.render(path, 0, "720", remote=directory)
+    assert process.call_count == 5
+    reader.get_file_item_strict.return_value = None
+    with pytest.raises(OSError):
+        files.render(path, 0, "720", remote=directory)
+    reader.get_file_item_strict.side_effect = [item, item.model_copy(update={"size": 1000}), item, item]
+    with pytest.raises(OSError, match="共享文件已变化"):
+        files.render(path, 12, "720", remote=directory)
+    files.render(path, 12, "720", remote=directory)
+    assert process.call_count == 7

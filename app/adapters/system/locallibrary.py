@@ -2874,7 +2874,18 @@ def render(path: Path, start: float, mode: str, hdr: bool = False, length: float
     if remote:
         if mode not in ("480", "720") or burn:
             raise ValueError("共享文件不支持当前转换档位")
-        return _render_process(path, start, mode, hdr, length, burn, remote)
+        revision = _share_revision(remote, remote.get(path))
+        if revision is None:
+            return _render_process(path, start, mode, hdr, length, burn, remote)
+
+        def render_shared() -> bytes:
+            """复核转码期间的文件变化，失败不写入缓存，所有等待方均可重新请求。"""
+            data = _render_process(path, start, mode, hdr, length, burn, remote)
+            if _share_revision(remote, remote.get(path)) != revision:
+                raise OSError("共享文件已变化")
+            return data
+
+        return _rendered_media.run((path, revision, start, mode, hdr, length, None), render_shared)
     stamp = _stamp(path.stat())
     caption = (burn.path, burn.index, burn.bitmap, _stamp(burn.path.stat())) if burn else None
     return _rendered_media.run((path, stamp, start, mode, hdr, length, caption),
