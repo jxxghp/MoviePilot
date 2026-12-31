@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from threading import Lock, RLock
@@ -98,6 +99,21 @@ class PlaybackSnapshot:
     position_ms: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class PlaybackEvent:
+    """
+    一次已接受的播放状态变更，仅供本机可信插件增量读取。
+
+    :param cursor: 进程内单调递增的事件序号
+    :param action: 准入、起播、进度、暂停、恢复或终止
+    :param snapshot: 变更完成时的不可变状态
+    """
+
+    cursor: int
+    action: Literal["ready", "started", "progress", "paused", "resumed", "stopped"]
+    snapshot: PlaybackSnapshot
+
+
 class PlaybackDenied(Exception):
     """播放准入失败，异常文本可以作为当前成员的提示。"""
 
@@ -139,15 +155,43 @@ class LocalPlaybackControl:
         self._lock = RLock()
         self._policies: dict[str, _Policy] = {}
         self._sessions: dict[str, _Session] = {}
+        self._events: deque[PlaybackEvent] = deque(maxlen=2048)
+        self._cursor = 0
 
-    def configure(self, owner: str, members: frozenset[int],
-                  authorize: Callable[[PlaybackRequest], PlaybackDecision] | None) -> None:
+    def events(self, after: int = 0, member_id: int | None = None) -> tuple[PlaybackEvent, ...]:
+        """返回已接受的状态变更。轮询会封存超时会话，不执行任何策略回调。"""
+        with self._lock:
+            self._prune()
+            return tuple(
+                event
+                for event in self._events
+                if event.cursor > after and (member_id is None or event.snapshot.context.member_id == member_id)
+            )
+
+    def _record(
+        self,
+        action: Literal["ready", "started", "progress", "paused", "resumed", "stopped"],
+        snapshot: PlaybackSnapshot,
+    ) -> None:
+        """在注册表锁内记录事件，避免在取流线程执行任意插件监听逻辑。"""
+        self._cursor += 1
+        self._events.append(PlaybackEvent(self._cursor, action, snapshot))
+
+    def configure(
+        self,
+        owner: str,
+        members: frozenset[int],
+        authorize: Callable[[PlaybackRequest], PlaybackDecision] | None,
+        changed: frozenset[int] | None = None,
+    ) -> None:
         """原子替换策略，仅撤销受此策略旧范围或新范围影响的会话。"""
         with self._lock:
             previous = self._policies.pop(owner, None)
             if members:
                 self._policies[owner] = _Policy(members, authorize)
             affected = members | (previous.members if previous else frozenset())
+            if previous and previous.authorize == authorize and changed is not None:
+                affected = (members ^ previous.members) | (changed & affected)
             for session in self._sessions.values():
                 if session.snapshot.context.member_id in affected:
                     self._stop(session, "播放规则已更新，请重新打开播放器")
@@ -170,7 +214,9 @@ class LocalPlaybackControl:
             self._prune()
             if len(self._sessions) >= _MAX_SESSIONS:
                 raise PlaybackDenied("受控播放会话过多，请稍后重试")
-            session = _Session(PlaybackSnapshot(context, "ready", 0, None, -1), self._clock() + MAX_LEASE_SECONDS, Lock())
+            session = _Session(
+                PlaybackSnapshot(context, "ready", 0, None, -1), self._clock() + MAX_LEASE_SECONDS, Lock()
+            )
             self._sessions[context.session_id] = session
         try:
             return self._authorize(session, "play", 0, 0)
@@ -188,8 +234,7 @@ class LocalPlaybackControl:
         with self._lock:
             return self._status(self._owned(session_id, member_id))
 
-    def check_stream(self, session_id: str, member_id: int | None, item_id: str,
-                     source_id: str) -> PlaybackSnapshot:
+    def check_stream(self, session_id: str, member_id: int | None, item_id: str, source_id: str) -> PlaybackSnapshot:
         """核对真实条目、版本及授权状态，不能凭会话号跨账号取流。"""
         snapshot = self.status(session_id, member_id)
         if snapshot.context.item_id != item_id or snapshot.context.media_source_id != source_id:
@@ -198,8 +243,14 @@ class LocalPlaybackControl:
             raise PlaybackDenied(snapshot.reason or "播放授权已结束")
         return snapshot
 
-    def update(self, session_id: str, member_id: int, sequence: int, position_ms: int,
-               action: Literal["renew", "pause", "resume", "stop"]) -> PlaybackSnapshot:
+    def update(
+        self,
+        session_id: str,
+        member_id: int,
+        sequence: int,
+        position_ms: int,
+        action: Literal["renew", "pause", "resume", "stop"],
+    ) -> PlaybackSnapshot:
         """保序更新会话。暂停释放客户端播放权，恢复必须重新获批。"""
         with self._lock:
             session = self._owned(session_id, member_id)
@@ -211,9 +262,11 @@ class LocalPlaybackControl:
                 if action == "stop":
                     return self._stop(session, "播放已结束", sequence, position_ms)
                 if action == "pause":
-                    session.snapshot = replace(snapshot, state="paused", remaining_ms=0, sequence=sequence,
-                                               position_ms=position_ms)
+                    session.snapshot = replace(
+                        snapshot, state="paused", remaining_ms=0, sequence=sequence, position_ms=position_ms
+                    )
                     session.deadline = self._clock() + _TERMINAL_RETENTION
+                    self._record("paused", session.snapshot)
                     return session.snapshot
                 if (action == "resume") != (snapshot.state == "paused"):
                     return snapshot
@@ -227,9 +280,12 @@ class LocalPlaybackControl:
         """返回满足成员过滤条件的活跃会话快照。"""
         with self._lock:
             self._prune()
-            return tuple(snapshot for session in self._sessions.values()
-                         if (snapshot := self._status(session)).state in {"ready", "playing", "paused"}
-                         and (member_id is None or snapshot.context.member_id == member_id))
+            return tuple(
+                snapshot
+                for session in self._sessions.values()
+                if (snapshot := self._status(session)).state in {"ready", "playing", "paused"}
+                and (member_id is None or snapshot.context.member_id == member_id)
+            )
 
     def terminate(self, session_id: str, reason: str) -> bool:
         """幂等终止会话。迟到的授权回执不能恢复已停止的会话。"""
@@ -257,15 +313,23 @@ class LocalPlaybackControl:
             return self._stop(session, snapshot.reason or "播放授权已结束")
         return replace(snapshot, remaining_ms=0 if snapshot.state == "paused" else remaining)
 
-    def _stop(self, session: _Session, reason: str, sequence: int | None = None,
-              position_ms: int | None = None) -> PlaybackSnapshot:
+    def _stop(
+        self, session: _Session, reason: str, sequence: int | None = None, position_ms: int | None = None
+    ) -> PlaybackSnapshot:
         """保持第一个终止原因与终止状态，短期保留供断线重连读取。"""
         snapshot = session.snapshot
         if snapshot.state != "stopped":
-            session.snapshot = replace(snapshot, state="stopped", remaining_ms=0, reason=reason[:200],
-                                       sequence=snapshot.sequence if sequence is None else sequence,
-                                       position_ms=snapshot.position_ms if position_ms is None else position_ms)
+            session.snapshot = replace(
+                snapshot,
+                state="stopped",
+                remaining_ms=0,
+                reason=reason[:200],
+                sequence=snapshot.sequence if sequence is None else sequence,
+                position_ms=snapshot.position_ms if position_ms is None else position_ms,
+            )
             session.deadline = self._clock() + _TERMINAL_RETENTION
+            if snapshot.sequence >= 0:
+                self._record("stopped", session.snapshot)
         return session.snapshot
 
     def _prune(self) -> None:
@@ -275,8 +339,9 @@ class LocalPlaybackControl:
             if self._status(session).state == "stopped" and session.deadline <= now:
                 del self._sessions[session_id]
 
-    def _authorize(self, session: _Session, action: Literal["play", "renew", "resume"],
-                   sequence: int, position_ms: int) -> PlaybackSnapshot:
+    def _authorize(
+        self, session: _Session, action: Literal["play", "renew", "resume"], sequence: int, position_ms: int
+    ) -> PlaybackSnapshot:
         """在锁外逐个收窄授权，提交时复核撤销状态和截止时间。"""
         with self._lock:
             started = self._clock()
@@ -293,13 +358,28 @@ class LocalPlaybackControl:
                 self._stop(session, decision.reason or "播放授权已结束", sequence, position_ms)
                 raise PlaybackDenied(session.snapshot.reason or "播放授权已结束")
             session.deadline = deadline
-            session.snapshot = PlaybackSnapshot(context, "ready" if action == "play" else "playing", 0,
-                                                decision.reason, sequence, position_ms)
-            return self._status(session)
+            session.snapshot = PlaybackSnapshot(
+                context, "ready" if action == "play" else "playing", 0, decision.reason, sequence, position_ms
+            )
+            current = self._status(session)
+            if current.state == "stopped":
+                raise PlaybackDenied(current.reason or "播放授权已结束")
+            if action == "play":
+                self._record("ready", current)
+            elif action == "resume":
+                self._record("resumed", current)
+            else:
+                self._record("started" if snapshot.state == "ready" else "progress", current)
+            return current
 
     @staticmethod
-    def _decide(policies: tuple[_Policy, ...], context: PlaybackContext,
-                action: Literal["play", "renew", "resume"], sequence: int, remaining: int) -> PlaybackDecision:
+    def _decide(
+        policies: tuple[_Policy, ...],
+        context: PlaybackContext,
+        action: Literal["play", "renew", "resume"],
+        sequence: int,
+        remaining: int,
+    ) -> PlaybackDecision:
         """任一拒绝生效，允许的时长取最小值，策略异常按受控成员失败关闭。"""
         decision = PlaybackDecision(MAX_LEASE_SECONDS * 1000)
         if not policies:

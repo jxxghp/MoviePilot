@@ -161,7 +161,7 @@ def playback_denied(message: str, code: str = "playback_denied") -> HTTPExceptio
 def _guard_media_response(response: StreamingResponse, member_id: int | None, session_id: str | None,
                           item_id: str, source_id: str) -> StreamingResponse:
     """停止发出撤销后的内容块，同时保留原响应的资源回收。"""
-    body = response.body_iterator
+    body = aiter(response.body_iterator)
 
     def allowed() -> bool:
         """没有会话的旧流在策略启用后失去播放权。"""
@@ -260,7 +260,7 @@ class LocalStream:
         member_id = self.member_id
         if member_id is None or not local_playback.controlled(member_id):
             return None
-        if request.query_params.get("playback_control") != "1":
+        if request.query_params.get("playback_control") != "1" and request.headers.get("x-mp-playback-control") != "1":
             raise playback_denied("此成员需要支持播放控制的客户端，请更新后重试", "playback_upgrade_required")
         try:
             return local_playback.open(PlaybackContext(

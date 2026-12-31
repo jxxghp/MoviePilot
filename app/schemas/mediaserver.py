@@ -404,7 +404,9 @@ class MediaServerChapter(BaseModel):
 
 
 class MediaServerPlaybackLease(BaseModel):
-    """播放器控制回执，剩余时间应以发起请求时的单调时钟为锚。"""
+    """
+    播放器控制回执，剩余时间应以发起请求时的单调时钟为锚。
+    """
 
     state: Literal["ready", "playing", "paused", "stopped"] = Field(description="会话状态")
     remaining_ms: int = Field(ge=0, description="服务端租约剩余毫秒")
@@ -412,7 +414,9 @@ class MediaServerPlaybackLease(BaseModel):
 
 
 class MediaServerPlaybackCommand(BaseModel):
-    """在线控制操作，与可离线补报的观看进度分开。"""
+    """
+    在线控制操作，与可离线补报的观看进度分开。
+    """
 
     sequence: int = Field(ge=1, description="单调递增控制序号")
     position_ms: int = Field(default=0, ge=0, description="当前播放位置")

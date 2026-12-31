@@ -108,3 +108,24 @@ def test_renewal_refusal_is_terminal():
     assert control.update("id", 7, 1, 20, "renew").reason == "时段结束"
     with pytest.raises(PlaybackDenied, match="时段结束"):
         control.check_stream("id", 7, "item", "source")
+
+
+def test_sdk_lifecycle_cursor_and_member_isolation(monkeypatch):
+    """SDK 仅记录一次已接受的状态变更，重复指令及其他成员不会污染增量游标。"""
+    from app.sdk import playback
+
+    now = [2.0]
+    control = LocalPlaybackControl(lambda: now[0])
+    monkeypatch.setattr(playback, "local_playback", control)
+    playback.configure_policy("example", [2, 3], lambda _: PlaybackDecision(1000))
+    control.open(PlaybackContext("session", 2, "item", "v", "电影", "video"))
+    control.open(PlaybackContext("another", 3, "item", "v", "电影", "video"))
+    for seq, action in enumerate(("renew", "renew", "pause", "resume"), 1):
+        control.update("session", 2, seq, 300 * seq, action)
+        control.update("session", 2, seq, 900 * seq, action)
+    events = playback.playback_events(member_id=2)
+    assert [event.action for event in events] == ["ready", "started", "progress", "paused", "resumed"]
+    assert events[-1].snapshot.position_ms == 1200
+    now[0] += 2
+    assert [event.action for event in playback.playback_events(events[-1].cursor, 2)] == ["stopped"]
+    assert playback.list_active_sessions() == ()
