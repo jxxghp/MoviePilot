@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from app.adapters.system import locallibrary as files
+from app.api.dependencies.auth import get_auth_service
 from app.api.endpoints import mediaserver
 from app.application import localrefresh, localwatch, service
 from app.modules.localmedia import LocalMediaModule, library
@@ -102,6 +103,29 @@ def home(tmp_path, monkeypatch):
     library._index.cache_clear()
     files.scan.cache_clear()
     files._nfo.cache_clear()
+
+
+def test_latest_shows_local_year_and_overview(home):
+    """
+    最近入库应保留电影和整剧各自的年份与简介，缺少元数据时不借用其他条目的内容。
+
+    :param home: 具有本地媒体库访问权的成员及临时媒体目录
+    """
+    member = SimpleNamespace(is_active=True, is_superuser=False, permissions={"discovery": True})
+    home.client.app.dependency_overrides[get_auth_service] = lambda: SimpleNamespace(get_user_by_id=lambda _: member)
+    (home.root / "tvshow.nfo").write_text(
+        "<tvshow><title>剧集</title><premiered>2021-03-02</premiered><plot>整剧简介</plot></tvshow>"
+    )
+    (home.root / "Show.S02E01.nfo").write_text("<episodedetails><plot>单集简介</plot></episodedetails>")
+    (home.root / "Bare.mp4").touch()
+
+    response = home.client.get("latest", params={"server": library.SERVER})
+    assert response.status_code == 200
+    rows = {row["title"]: row for row in response.json()["data"]}
+    assert (rows["A"]["year"], rows["A"]["overview"]) == ("2023", "简介")
+    assert (rows["剧集"]["year"], rows["剧集"]["overview"]) == ("2021", "整剧简介")
+    assert rows["剧集"]["unplayed_count"] == 2
+    assert rows["Bare"]["year"] is None and rows["Bare"].get("overview") is None
 
 
 def test_browse_versions_range_and_revoke(home):

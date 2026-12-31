@@ -941,6 +941,7 @@ class MediaServerPlayItem(BaseModel):
     server_id: Optional[str] = Field(default=None, description="媒体服务器 ID")
     title: Optional[str] = Field(default=None, description="标题")
     subtitle: Optional[str] = Field(default=None, description="副标题")
+    overview: Optional[str] = Field(default=None, exclude_if=lambda value: value is None, description="剧情或条目简介")
     year: Optional[Union[str, int]] = Field(default=None, description="发行年份")
     type: Optional[str] = Field(default=None, description="类型标识")
     item_type: Optional[str] = Field(default=None, description="媒体服务器条目范围：Movie、Series、Season、Episode 等")

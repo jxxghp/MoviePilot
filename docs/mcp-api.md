@@ -228,8 +228,9 @@ RSS 检查也会在订阅资源日志和活动中说明关联专辑或待确认�
 
 管理员通过 `GET /api/v1/mediaserver/local-libraries` 读取目录、成员、版本以及可选存储实例的名称和类型映射（`storages`、`storage_types`），使用同路径 POST 提交 revision 和 save、remove 或 refresh 操作。已有库使用原 id，新增时不传 id。save 传入 storage 实例编号和该存储内的绝对路径 root，省略 storage 时编辑保留原实例，新增默认使用 local。保存时可用 `cover_data` 提交纯 Base64 图片，省略或 null 保留原图，空字符串移除。配置返回 `cover_url`，媒体库列表优先使用 `image`，未设置时沿用 `image_list`。封面地址需要同源资源授权。刷新时携带 id 只扫描指定库及其合并组，省略或传空值则刷新全部。响应的 `scan` 包含当前进程最近任务的状态、进度、更新时间及变更和移除数量。收到排队回执后使用 GET 查询结果。接口不开放给渠道令牌。详见[本地媒体库](local-media-library.md)。
 
-`library.latest`（`GET /api/v1/mediaserver/latest`）为当前查询账号返回最新入库条目，新增可空
-`item_type`、`played`、`unplayed_count`。Emby/Jellyfin/Plex 的 Series/Season 未看集数只统计已有未看集，
+`library.latest`（`GET /api/v1/mediaserver/latest`）为当前查询账号返回最新入库条目。
+本地媒体库通过 `year` 返回年份，缺失时从首映或首播日期提取。可选的 `overview` 返回本地 NFO 中的剧情简介，整剧使用整剧简介。`subtitle` 保留原副标题。
+条目的 `item_type`、`played`、`unplayed_count` 可为空。Emby/Jellyfin/Plex 的 Series/Season 未看集数只统计已有未看集，
 不统计缺集；电影没有集数角标。旧服务、字段缺失或不支持观看状态时保留 `null`，不可补零或据入库标记判定已看完。
 绑定凭据优先且失效不回退管理员，详情见 [媒体查询内容契约](media-server-query.md)。
 

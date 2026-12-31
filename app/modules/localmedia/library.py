@@ -2280,7 +2280,8 @@ class LocalLibrary:
             rows.sort(key=lambda item: self.watched.get(item.item_id, 0), reverse=True)
         else:
             page = self.browse_items(start_index=offset, limit=limit, sort_order="desc", **query)
-            return [self.card(item) for item in page.items]
+            # 搜索带有筛选条件，只有最近入库的海报需要随列表返回简介。
+            return [self.card(item, latest=not query) for item in page.items]
         return [self.card(item, landscape=True) for item in rows[offset:offset + limit]]
 
     def wallpapers(self, limit: int) -> list[str]:
@@ -2299,9 +2300,15 @@ class LocalLibrary:
         return [url for row in ordered if (url := row.backdrop or row.poster)][:limit]
 
     @staticmethod
-    def card(item: media.MediaServerBrowseItem, *, landscape: bool = False) -> media.MediaServerPlayItem:
+    def card(item: media.MediaServerBrowseItem, *, landscape: bool = False,
+             latest: bool = False) -> media.MediaServerPlayItem:
         """
         从当前成员可见的版本生成卡片，避免复用收藏时已失效的标题或链接。
+
+        :param item: 已按成员授权筛选的条目
+        :param landscape: 继续观看优先使用横图
+        :param latest: 最近入库从本页元数据补齐展示年份和简介
+        :return: 保留原副标题和观看状态的首页卡片
         """
         subtitle = item.subtitle
         if not subtitle and item.item_type == "Episode":
@@ -2312,9 +2319,15 @@ class LocalLibrary:
                 parts.append(f"S{item.season_number:02d}E{item.episode_number:02d}")
             subtitle = " · ".join(parts) or None
         image = (item.thumb or item.backdrop or item.poster) if landscape else item.poster
+        year = item.year
+        if latest and not year:
+            # 部分 NFO 仅提供首映或首播日期，展示用年份不参与作品编号和版本合并。
+            premiere = re.fullmatch(r"([1-9][0-9]{3})(?:-[0-9]{2}-[0-9]{2})?", item.premiere_date or "")
+            year = premiere[1] if premiere else None
         return media.MediaServerPlayItem(
             server=SERVER, item_id=item.item_id, id=item.item_id, title=item.title, subtitle=subtitle,
-            type=item.media_type, item_type=item.item_type, year=item.year, server_type=_TYPE,
+            type=item.media_type, item_type=item.item_type, year=year, server_type=_TYPE,
+            overview=item.overview if latest else None,
             played=item.played, percent=item.played_percentage, image=image,
             unplayed_count=item.unplayed_count,
         )
