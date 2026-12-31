@@ -1,6 +1,6 @@
 ---
 name: moviepilot-api
-version: 90
+version: 91
 description: >-
   Use this skill for MoviePilot product operations such as media search, torrent
   search, downloads, subscriptions, library checks, sites, storage, workflows,
@@ -465,6 +465,10 @@ Plugin metadata may include `plugin_readme`, an optional HTTP(S) documentation l
 The UI resolves missing links through the admin REST endpoint
 `GET /api/v1/plugin/readme/{plugin_id}?repo_url=...`, which returns `url` or null
 without installing the plugin. This endpoint does not add an Agent operation.
+
+The administrator UI uses GET /api/v1/plugin/market/page for paged display.
+It returns items, total, revision, stale and first-page options. Restart at page one
+when the revision changes. Keep using plugin.market for the existing MCP operation.
 
 For installed plugins with a bound source, `plugin.market` only lists an update
 when that repository has a newer version. A higher version in another repository

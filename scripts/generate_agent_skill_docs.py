@@ -18,8 +18,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 # 与对应 SKILL.md 同步维护，重新生成不能回退用户同步所需的版本。
-MOVIEPILOT_API_SKILL_VERSION = "90"
-DATABASE_OPERATION_SKILL_VERSION = "27"
+MOVIEPILOT_API_SKILL_VERSION = "91"
+DATABASE_OPERATION_SKILL_VERSION = "28"
 
 
 DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
@@ -196,6 +196,16 @@ DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
         "Diagnosing clone naming and ownership, inspecting what a plugin or one of its clones is configured "
         "with, or finding which instance currently overrides the global log level and until when.",
         "Owned by the plugin instance, plugin configuration, and plugin log-level APIs; never edit rows directly.",
+    ),
+    "pluginmarketitem": (
+        "Stores the filter fields, public ranking metrics and card data of the latest plugin market snapshot.",
+        "Checking the visible catalog, filter matches or ordering after a refresh.",
+        "Recreated by market refresh. Never use these cached rows to authorize installation or an update.",
+    ),
+    "pluginmarketsnapshot": (
+        "Records the market configuration fingerprint, revision, publication time and global filter options.",
+        "Diagnosing stale or missing market results across restarts.",
+        "Published together with pluginmarketitem. Refresh the market to replace both tables.",
     ),
     "searchsession": (
         "Stores the page cursor and pending candidates of one unfinished subscription search task, without site "

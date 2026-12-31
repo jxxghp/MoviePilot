@@ -135,6 +135,16 @@ Server 使用独立 SQL 表长期保存关系，不属于识别缓存清理范�
 
 **最短调用路径：**配置连接与密钥 → `initialize` → `notifications/initialized` → `tools/list` → `tools/call`。已有 MCP 客户端通常会自动完成初始化和工具发现，只需配置下表中的连接信息。
 
+### 插件市场分页
+
+管理员市场展示使用 GET /api/v1/plugin/market/page。page 从 1 开始，count 默认 20、上限 200。
+view 支持 available（默认）、all 和 updates。keyword 匹配插件标识、名称、描述、作者与标签，
+author、label、repo 可重复传入，组内任一匹配，组间同时匹配。本地仓库用 local:// 表示。
+sort_by 支持 count、average_rating、plugin_name、plugin_author、repo_url、add_time、latest 和 default。
+返回 items、total、revision 和 stale。首屏 options 包含 authors、labels、repos 和独立的 updates。
+revision 变化时从首页重查。refresh 重新投影当前索引，force 重新拉取上游。刷新失败时优先使用
+同一配置下的持久化快照并标记 stale。安装与来源选择仍使用实时库存。原 plugin.market 契约保持不变。
+
 ### 插件安装前说明入口
 
 `GET /api/v1/plugin/?state=market` 在没有在线候选且存在插件索引读取失败时返回 HTTP `424`，

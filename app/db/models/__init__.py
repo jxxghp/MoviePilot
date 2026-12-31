@@ -85,6 +85,7 @@ def load_all_models() -> None:
     """
     显式导入全部 ORM 模型，供建表和 Alembic 元数据收集使用。
     """
+    import_module("app.db.models.pluginmarket")
     import_module("app.db.models.authorization")
     import_module("app.db.models.webpush")
     import_module("app.db.models.downloadtask")
