@@ -2027,6 +2027,50 @@ class Ugreen:
             next_start_index=safe_start + len(page),
         )
 
+    def __browse_media_service_series(
+        self,
+        cfg: EmbyBrowseConfig,
+        *,
+        parent_id: str,
+        item_type: Optional[str],
+        start_index: int,
+        limit: int,
+    ) -> Optional[_SchemaMediaServerBrowsePage]:
+        """
+        浏览媒体库服务中某部电视剧的分季列表。
+
+        绿联同样不支持 Users/{uid}/Items 的剧集 ParentId 查询，
+        改为读取 Shows/{series_id}/Seasons 接口后本地分页。
+
+        :param cfg: 媒体库服务浏览配置
+        :param parent_id: 剧集条目标识
+        :param item_type: 可选条目类型过滤
+        :param start_index: 零基分页偏移
+        :param limit: 单页数量上限
+        :return: 分页浏览结果；没有季信息时返回 None
+        """
+        seasons = emby_seasons(cfg, str(parent_id))
+        if not seasons:
+            return None
+        if item_type:
+            wanted = str(item_type).strip().casefold()
+            seasons = [
+                season for season in seasons
+                if (season.item_type or "").casefold() == wanted
+            ]
+        safe_start = max(0, int(start_index))
+        safe_limit = max(1, min(int(limit), 100))
+        page = seasons[safe_start:safe_start + safe_limit]
+        total = len(seasons)
+        return _SchemaMediaServerBrowsePage(
+            items=page,
+            total_count=total,
+            start_index=safe_start,
+            limit=safe_limit,
+            has_more=safe_start + len(page) < total,
+            next_start_index=safe_start + len(page),
+        )
+
     def browse_items(
         self,
         *,
@@ -2057,6 +2101,15 @@ class Ugreen:
                 )
                 if season_page is not None:
                     return season_page
+                series_page = self.__browse_media_service_series(
+                    cfg,
+                    parent_id=str(parent_id),
+                    item_type=item_type,
+                    start_index=start_index,
+                    limit=limit,
+                )
+                if series_page is not None:
+                    return series_page
             return emby_browse_items(
                 cfg,
                 library_id=library_id,
