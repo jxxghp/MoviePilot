@@ -572,6 +572,36 @@ class RecognitionMixin:
         return bool(plan.share_meta and not plan.media_id)
 
     @staticmethod
+    def _share_report_year_conflict(meta: Optional[MetaBase],
+                                    mediainfo: Optional[MediaInfo | MusicInfo]) -> bool:
+        """
+        判断名称识别结果与元数据年份是否冲突，冲突时不得上报共享识别池。
+
+        本地识别缓存在年份不符时拒绝写入，共享上报此前缺少同样的保护：软年份
+        回退命中的同名异年候选（如 2026 年新季被认成多年前的前作）会被写成
+        共享池的正式答案，污染其他实例的同名识别。识别结果照常返回，只是不上报。
+
+        :param meta: 当前识别请求的解析元数据
+        :param mediainfo: 待上报的识别结果
+        :return: 年份冲突不应上报时为 True，否则为 False
+        """
+        if not meta or not mediainfo:
+            return False
+        meta_year = str(meta.year)[:4] if meta.year else None
+        info_year = getattr(mediainfo, "year", None)
+        info_year = str(info_year)[:4] if info_year else None
+        if not meta_year or not info_year or meta_year == info_year:
+            return False
+        # 电视剧主年份不符时，目标季首播年份相符即是真正的新一季续作，不算冲突
+        if getattr(mediainfo, "type", None) == MediaType.TV and meta.begin_season is not None:
+            season_years = getattr(mediainfo, "season_years", None) or {}
+            season_year = season_years.get(meta.begin_season)
+            season_year = str(season_year)[:4] if season_year else None
+            if season_year == meta_year:
+                return False
+        return True
+
+    @staticmethod
     def _snapshot_recognize_cache_meta(meta: Optional[MetaBase]) -> Optional[MetaBase]:
         """
         保存共享识别前的本地缓存关键元数据，用于共享成功后回填正缓存覆盖负缓存。
@@ -684,7 +714,8 @@ class RecognitionMixin:
         if music_recognition_needs_confirmation(outcome.result):
             return outcome.result
         if outcome.has_identity:
-            if cls._can_report_media_recognize_share(plan) and outcome.should_report:
+            if cls._can_report_media_recognize_share(plan) and outcome.should_report \
+                    and not cls._share_report_year_conflict(plan.meta, outcome.candidate):
                 yield _RecognitionStep(
                     action=_RecognitionAction.REPORT,
                     kwargs={
