@@ -62,6 +62,7 @@ from app.api.dependencies.locallibrary import (
     manage_libraries,
     member_candidates,
     playback_denied,
+    watch_segment,
 )
 from app.api.endpoints.storage import _ensure_manage_storage_item
 from app.api.principal import ApiPrincipal
@@ -1008,11 +1009,12 @@ class _ConfiguredStream:
             else:
                 kind, original, hosts = self._original(session.server, itemid, item, path, source_id, session)
                 if kind == "file":
-                    return _render(Path(original), position, quality, hdr, length)
+                    return _render(request, Path(original), position, quality, hdr, length)
                 source = str(original)
             headers = _merge_stream_user_agent(session.upstream_headers if kind == "server" else None,
                                                request.headers.get("user-agent"))
-            return _render(media_input(upstream_media_ranges(source, hosts, headers)), position, quality, hdr, length)
+            return _render(request, media_input(upstream_media_ranges(source, hosts, headers)),
+                           position, quality, hdr, length)
 
         return hls_response(request, _web_stream_params(session), "auto",
                             media_files.segment_times(duration), render_segment)
@@ -1653,6 +1655,7 @@ def _trime_session_source(
     methods=["GET", "HEAD"],
     summary="流式读取已入库媒体",
     name="stream_item_content",
+    dependencies=[Depends(watch_segment, scope="function")],
     response_class=StreamingResponse,
     response_model=None,
     responses={

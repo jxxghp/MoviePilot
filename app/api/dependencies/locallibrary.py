@@ -2,9 +2,11 @@
 管理目录配置，按当前请求授权生成本地库播放链接、字幕、海报及流式响应。
 """
 
+import asyncio
 import re
 import subprocess
 from collections.abc import AsyncIterator, Callable, Iterator
+from concurrent.futures import Future
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Any, Self, cast
@@ -31,6 +33,7 @@ from app.adapters.mediastream import (
 )
 from app.adapters.system import locallibrary as files
 from app.adapters.system.readonlystorage import StorageDirectory, storage_account, storage_labels
+from app.api.context import get_background_task_registry_compat
 from app.api.principal import ApiPrincipal
 from app.application.danmaku import is_danmaku_enabled
 from app.application.localrefresh import local_scan_status, managed_local_scan, request_local_scan, stop_local_scan
@@ -84,6 +87,8 @@ def manage_libraries(members: dict[int, str], change: LibraryChange | None = Non
 
 SERVER = media.LOCAL_MEDIA_SERVER
 _TYPE = "local"
+# 播放器重连同一分片时复用在途转码。只推迟断连清理，不推迟接收或交付分片。
+_SEGMENT_RECONNECT_SECONDS = 0.15
 
 
 def account_library(user: TokenPayload, item_id: str | None = None, *, history: bool = True,
@@ -446,7 +451,7 @@ class LocalStream:
             position = index * max(60000, source.duration_ms // 100)
         if position >= source.duration_ms:
             raise HTTPException(404, "无预览")
-        return _render(path, position / 1000, "preview")
+        return _render(request, path, position / 1000, "preview")
 
     def convert(self, request: Request, item_id: str, path: Path, source: media.MediaServerMediaSource, session_id: str | None = None) -> StreamingResponse:
         """
@@ -481,11 +486,47 @@ class LocalStream:
             按选定原画的动态范围生成单个分片，共享文件不交给本机文件接口。
             """
             original = self.view.require(item_id).media_sources[0]
-            return _render(path, position, "720" if burn else quality,
+            return _render(request, path, position, "720" if burn else quality,
                            any(track.video_range in {"PQ", "HLG"} for track in original.streams),
                            length, burn, remote)
 
         return hls_response(request, params, mode, points, render_segment)
+
+
+async def watch_segment(request: Request) -> AsyncIterator[None]:
+    """
+    仅在生成分片期间等待 ASGI 断连通知。返回响应前结束监听，不与流式响应竞争接收消息。
+
+    :param request: 当前的媒体请求
+    :yields: 继续执行原有的授权和读取流程
+    """
+    if request.method != "GET" or "segment" not in request.query_params:
+        yield
+        return
+
+    disconnect: Future[None] = Future()
+    request.state.segment_disconnect = disconnect
+
+    async def receive_disconnect() -> None:
+        """
+        等到客户端明确关闭连接，未收到断连消息时不干预转码。
+        """
+        while True:
+            if (await request.receive())["type"] == "http.disconnect":
+                await asyncio.sleep(_SEGMENT_RECONNECT_SECONDS)
+                disconnect.set_result(None)
+                return
+
+    watcher = get_background_task_registry_compat(request).create(
+        receive_disconnect(), owner="mediaserver.segment.disconnect"
+    )
+    try:
+        yield
+    finally:
+        if not disconnect.done():
+            disconnect.set_result(None)
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
 
 
 def hls_response(request: Request, params: dict[str, str], mode: str, points: tuple[float, ...],
@@ -535,12 +576,13 @@ def _playlist_response(request: Request, body: bytes) -> StreamingResponse:
                              media_type="application/vnd.apple.mpegurl")
 
 
-def _render(path: Path | AbstractContextManager[str], position: float, mode: str, hdr: bool = False,
+def _render(request: Request, path: Path | AbstractContextManager[str], position: float, mode: str, hdr: bool = False,
             length: float = files.SEGMENT_SECONDS, burn: files.BurnTrack | None = None,
             remote: StorageDirectory | None = None) -> StreamingResponse:
     """
     不向客户端回显命令行、源文件或进程错误内容。
 
+    :param request: 当前媒体请求，分片可携带独立的断连信号
     :param path: 已授权媒体路径或受控回环输入
     :param position: 时间轴位置
     :param mode: 转换档位
@@ -551,10 +593,8 @@ def _render(path: Path | AbstractContextManager[str], position: float, mode: str
     :return: 转换输出
     """
     try:
-        if remote:
-            data = files.render(path, position, mode, hdr, length, burn, remote=remote)
-        else:
-            data = files.render(path, position, mode, hdr, length, burn)
+        data = files.render(path, position, mode, hdr, length, burn, remote=remote,
+                            disconnect=getattr(request.state, "segment_disconnect", None))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise HTTPException(503, "当前无法生成兼容媒体") from exc
     if not data:

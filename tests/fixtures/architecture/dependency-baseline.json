@@ -1005,8 +1005,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 12151,
-  "edge_sha256": "9d0a89e97683c2f620d2ce038ef9ede302f5ed4f085768208ce5dc107c898438",
+  "edge_count": 12153,
+  "edge_sha256": "d945524f80ff33b457a7a4ecf7e45237bd8c12675481aafe92ea7aa578dd6dcb",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -1262,6 +1262,7 @@
     "app.adapters.system.locallibrary -> app.adapters.cache.localmedia",
     "app.adapters.system.locallibrary -> app.adapters.system",
     "app.adapters.system.locallibrary -> app.adapters.system.mediainput",
+    "app.adapters.system.locallibrary -> app.adapters.system.mediaprocess",
     "app.adapters.system.locallibrary -> app.adapters.system.readonlystorage",
     "app.adapters.system.locallibrary -> app.runtime",
     "app.adapters.system.locallibrary -> app.runtime.execution",
@@ -2609,6 +2610,7 @@
     "app.api.dependencies.locallibrary -> app.adapters.system.locallibrary",
     "app.api.dependencies.locallibrary -> app.adapters.system.readonlystorage",
     "app.api.dependencies.locallibrary -> app.api",
+    "app.api.dependencies.locallibrary -> app.api.context",
     "app.api.dependencies.locallibrary -> app.api.principal",
     "app.api.dependencies.locallibrary -> app.application",
     "app.api.dependencies.locallibrary -> app.application.danmaku",
@@ -13160,7 +13162,7 @@
     "app.workflow.storage -> app.schemas.file",
     "app.workflow.storage -> app.schemas.workflow"
   ],
-  "module_count": 1348,
+  "module_count": 1349,
   "modules": [
     "app",
     "app.adapters",
@@ -13223,6 +13225,7 @@
     "app.adapters.system.indexworker",
     "app.adapters.system.locallibrary",
     "app.adapters.system.mediainput",
+    "app.adapters.system.mediaprocess",
     "app.adapters.system.package",
     "app.adapters.system.plugin",
     "app.adapters.system.plugin.dependency",

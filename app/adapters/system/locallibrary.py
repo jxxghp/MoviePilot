@@ -14,7 +14,7 @@ import time
 from asyncio import AbstractEventLoop
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable
-from concurrent.futures import Future
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, suppress
 from contextvars import Context
 from copy import copy
@@ -37,6 +37,7 @@ from pydantic_core import from_json, to_json
 from app.adapters.cache import artwork as artwork_cache
 from app.adapters.cache.localmedia import IndexCache, LiveIndexCache
 from app.adapters.system.mediainput import smb_input
+from app.adapters.system.mediaprocess import MediaRender
 from app.adapters.system.readonlystorage import (
     StorageDirectory,
     local_children,
@@ -111,7 +112,7 @@ class _RenderedMedia:
         """
         self._byte_limit = byte_limit
         self._lock = Lock()
-        self._running: dict[tuple[object, ...], Future[bytes]] = {}
+        self._running: dict[tuple[object, ...], tuple[Future[bytes], MediaRender]] = {}
         self._cache: OrderedDict[tuple[object, ...], tuple[float, bytes]] = OrderedDict()
         self._bytes = 0
         self._expiry_loop: ref[AbstractEventLoop] | None = None
@@ -120,6 +121,20 @@ class _RenderedMedia:
         """
         相同的并发请求等待第一个任务。失败会唤醒所有等待者，后续请求可重试。
         """
+        return self.segment(key, lambda _: build(), None)
+
+    def segment(self, key: tuple[object, ...], build: Callable[[MediaRender], bytes],
+                disconnect: Future[None] | None) -> bytes:
+        """
+        同一分片只转码一次。最后一个请求断开后允许下一次请求重建，旧进程不得覆盖新任务。
+
+        :param key: 已授权的文件版本与分片参数
+        :param build: 仅首次请求执行的生成操作
+        :param disconnect: 当前连接的断开通知
+        :return: 已完整生成的输出
+        """
+        if disconnect is not None and disconnect.done():
+            raise InterruptedError("分片请求已断开")
         with self._lock:
             if runtime_stop_state.is_system_stopped:
                 raise TimeoutError("媒体处理已停止")
@@ -127,18 +142,30 @@ class _RenderedMedia:
             if cached := self._cache.get(key):
                 self._cache.move_to_end(key)
                 return cached[1]
-            pending = self._running.get(key)
-            leader = pending is None
-            if leader:
-                if len(self._running) >= 8:
+            current = self._running.get(key)
+            if current and current[1].join(disconnect):
+                pending, job = current
+                leader = False
+            else:
+                if not current and len(self._running) >= 8:
                     raise TimeoutError("媒体处理队列已满")
-                pending = self._running[key] = Future()
-        assert pending is not None
+                pending, job = Future(), MediaRender(disconnect)
+                self._running[key] = pending, job
+                leader = True
         if not leader:
-            return pending.result(timeout=_PROCESS_WAIT + _RENDER_TIMEOUT + 22)
+            timeout = _PROCESS_WAIT + _RENDER_TIMEOUT + 22
+            if disconnect is None:
+                return pending.result(timeout=timeout)
+            signals: tuple[Future[Any], ...] = (pending, disconnect)
+            done, _ = wait(signals, timeout=timeout, return_when=FIRST_COMPLETED)
+            if disconnect in done:
+                raise InterruptedError("分片请求已断开")
+            return pending.result(timeout=0)
         try:
-            data = build()
+            job.check()
+            data = build(job)
             with self._lock:
+                job.check()
                 if data:
                     self._store(key, data)
             pending.set_result(data)
@@ -148,7 +175,8 @@ class _RenderedMedia:
             raise
         finally:
             with self._lock:
-                self._running.pop(key, None)
+                if self._running.get(key) == (pending, job):
+                    self._running.pop(key)
 
     def _expire(self) -> None:
         """
@@ -3208,7 +3236,8 @@ def _video_options(mode: str, hdr: bool, start: float, burn: BurnTrack | None) -
 
 
 def render(path: Path | AbstractContextManager[str], start: float, mode: str, hdr: bool = False, length: float = SEGMENT_SECONDS,
-           burn: BurnTrack | None = None, *, remote: Optional[StorageDirectory] = None) -> bytes:
+           burn: BurnTrack | None = None, *, remote: Optional[StorageDirectory] = None,
+           disconnect: Future[None] | None = None) -> bytes:
     """
     限并发、时长和输出大小，按需生成单张预览或独立媒体分片。
 
@@ -3219,43 +3248,55 @@ def render(path: Path | AbstractContextManager[str], start: float, mode: str, hd
     :param hdr: 是否需要映射到标准动态范围
     :param burn: 需要合成到画面的已授权字幕
     :param remote: SMB 来源，仅允许固定时间轴的视频重编码
+    :param disconnect: 当前请求断连时停止无人使用的转码
     :return: 本次请求的数据
     """
     if not isinstance(path, Path):
         if mode not in ("480", "720") or burn:
             raise ValueError("远程输入不支持当前转换档位")
         # 外部服务器的临时授权流不具备稳定的文件版本，仅供当前请求使用。
-        return _render_process(path, start, mode, hdr, length, None)
+        return _render_process(path, start, mode, hdr, length, None, MediaRender(disconnect))
     if remote:
         if mode not in ("480", "720") or burn:
             raise ValueError("共享文件不支持当前转换档位")
         revision = _share_revision(remote, remote.get(path))
         if revision is None:
-            return _render_process(smb_input(remote, path), start, mode, hdr, length, None)
+            return _render_process(smb_input(remote, path), start, mode, hdr, length, None, MediaRender(disconnect))
 
-        def render_shared() -> bytes:
+        def render_shared(job: MediaRender) -> bytes:
             """
             仅在确实需要转码时打开共享文件，复核版本后才交付缓存和等待者。
 
+            :param job: 共享当前输出的转码任务
             :return: 本次请求的固定时间轴分片
             """
-            data = _render_process(smb_input(remote, path), start, mode, hdr, length, None)
+            data = _render_process(smb_input(remote, path), start, mode, hdr, length, None, job)
             if _share_revision(remote, remote.get(path)) != revision:
                 raise OSError("共享文件已变化")
             return data
 
-        return _rendered_media.run((path, revision, start, mode, hdr, length, None), render_shared)
+        return _rendered_media.segment((path, revision, start, mode, hdr, length, None), render_shared, disconnect)
     stamp = _stamp(path.stat())
     caption = (burn.path, burn.index, burn.bitmap, _stamp(burn.path.stat())) if burn else None
-    return _rendered_media.run((path, stamp, start, mode, hdr, length, caption),
-                               lambda: _render_process(path, start, mode, hdr, length, burn))
+    return _rendered_media.segment((path, stamp, start, mode, hdr, length, caption),
+                                   lambda job: _render_process(path, start, mode, hdr, length, burn, job), disconnect)
 
 
 def _render_process(path: Path | AbstractContextManager[str], start: float, mode: str, hdr: bool,
-                    length: float, burn: BurnTrack | None) -> bytes:
+                    length: float, burn: BurnTrack | None, job: MediaRender) -> bytes:
     """
     对已授权输入执行限并发、限时和限制输出大小的单次渲染。
+
+    :param path: 已授权的源文件或临时回环输入
+    :param start: 本次转码的起始秒数
+    :param mode: 预览或转码档位
+    :param hdr: 是否转换动态范围
+    :param length: 本片时长秒数
+    :param burn: 需要合成的字幕轨
+    :param job: 本片共享的转码进程及断连状态
+    :return: 生成的完整分片或预览图
     """
+    job.check()
     options = _INPUT if isinstance(path, Path) else _LOOPBACK_INPUT
     command = ["ffmpeg", "-nostdin", "-v", "error", *options, "-threads", "2",
                "-ss", str(start), "-i", str(path)]
@@ -3267,6 +3308,7 @@ def _render_process(path: Path | AbstractContextManager[str], start: float, mode
         command.extend(["-avoid_negative_ts", "disabled", "-output_ts_offset", str(start), "-f", "mpegts"])
     command.extend(["-fs", str(_RENDER_BYTES), "pipe:1"])
     with _process_slot(_RENDER_SLOTS), ExitStack() as stack:
+        job.check()
         directory = None
         if not isinstance(path, Path):
             command[command.index("-i") + 1] = stack.enter_context(path)
@@ -3275,8 +3317,7 @@ def _render_process(path: Path | AbstractContextManager[str], start: float, mode
             captions = _captions(burn.path, burn.index, stat.st_mtime_ns, stat.st_size)
             directory = stack.enter_context(TemporaryDirectory(prefix="mp-captions-"))
             (Path(directory) / "captions.ass").write_bytes(captions)
-        data = subprocess.run(command, cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              check=True, timeout=_RENDER_TIMEOUT).stdout
+        data = job.run(command, directory, _RENDER_TIMEOUT)
     if len(data) >= _RENDER_BYTES:
         raise ValueError("分片超过大小限制")
     return data

@@ -65,7 +65,7 @@ def home(tmp_path, monkeypatch):
         "streams": [{"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080},
                     {"codec_type": "audio", "codec_name": "dts", "tags": {"language": "zho"}}],
     })
-    monkeypatch.setattr(files, "render", lambda _path, offset, mode, *_: f"{mode}@{offset}".encode())
+    monkeypatch.setattr(files, "render", lambda _path, offset, mode, *_, **_options: f"{mode}@{offset}".encode())
     user = TokenPayload(sub=1, username="first")
     module = LocalMediaModule()
     modules = [module]

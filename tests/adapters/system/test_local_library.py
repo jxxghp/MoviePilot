@@ -218,6 +218,177 @@ def test_concurrent_render_shares_output_without_blocking_probe(video, monkeypat
     assert runner.call_count == 3
 
 
+def test_cancelled_render_does_not_erase_replacement() -> None:
+    """
+    最后一人断开后立即重试同一分片，旧任务晚退出也不能清空新任务或写入半片。
+    """
+    cache = files._RenderedMedia()
+    first: Future[None] = Future()
+    second: Future[None] = Future()
+    entered, retrying, release, finish = Event(), Event(), Event(), Event()
+
+    def original(_job: files.MediaRender) -> bytes:
+        """
+        模拟断连之后仍返回部分数据的旧进程。
+
+        :param _job: 旧的转码任务
+        :return: 不可复用的部分数据
+        """
+        entered.set()
+        assert release.wait(5)
+        return b"partial"
+
+    def replacement(_job: files.MediaRender) -> bytes:
+        """
+        将重试任务保留到旧进程已退出。
+
+        :param _job: 重试的转码任务
+        :return: 可供回看复用的完整结果
+        """
+        retrying.set()
+        assert finish.wait(5)
+        return b"complete"
+
+    with ThreadPoolExecutor(2) as workers:
+        try:
+            old = workers.submit(cache.segment, (1,), original, first)
+            assert entered.wait(5)
+            first.set_result(None)
+            new = workers.submit(cache.segment, (1,), replacement, second)
+            assert retrying.wait(5)
+            release.set()
+            with pytest.raises(InterruptedError):
+                old.result(timeout=5)
+            assert (1,) in cache._running and not cache._cache
+        finally:
+            release.set()
+            finish.set()
+        assert new.result(timeout=5) == b"complete"
+    second.set_result(None)
+    assert cache.run((1,), lambda: b"unexpected") == b"complete"
+    assert not cache._running
+
+
+@pytest.mark.parametrize("leave_first", [True, False])
+def test_render_cancellation_preserves_other_clients(leave_first: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    两个用户只启动一次编码，先后任意一人离开都不影响另一个人。
+
+    :param leave_first: 是否由最先发起请求的成员离开
+    :param monkeypatch: 观察请求确实已加入当前任务
+    """
+    first: Future[None] = Future()
+    second: Future[None] = Future()
+    cache = files._RenderedMedia()
+    entered, joined, release = Event(), Event(), Event()
+    original = files.MediaRender.join
+
+    def join(job: files.MediaRender, signal: Future[None] | None) -> bool:
+        """
+        只在第二个请求已登记后发出通知。
+
+        :param job: 仍在生成的任务
+        :param signal: 第二人的断开信号
+        :return: 实际的加入结果
+        """
+        result = original(job, signal)
+        if result:
+            joined.set()
+        return result
+
+    def build(job: files.MediaRender) -> bytes:
+        """
+        保持输出到其中一人离开并确认没有误杀。
+
+        :param job: 两个请求共用的任务
+        :return: 唯一一次生成的完整数据
+        """
+        entered.set()
+        assert release.wait(5)
+        job.check()
+        return b"segment"
+
+    monkeypatch.setattr(files.MediaRender, "join", join)
+    unused = Mock(return_value=b"unexpected")
+    with ThreadPoolExecutor(2) as workers:
+        try:
+            leader = workers.submit(cache.segment, (1,), build, first)
+            assert entered.wait(5)
+            follower = workers.submit(cache.segment, (1,), unused, second)
+            assert joined.wait(5)
+            if leave_first:
+                first.set_result(None)
+            else:
+                second.set_result(None)
+                with pytest.raises(InterruptedError):
+                    follower.result(timeout=2)
+        finally:
+            release.set()
+        assert leader.result(timeout=5) == b"segment"
+        if leave_first:
+            assert follower.result(timeout=5) == b"segment"
+    unused.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["before", "launch", "running", "timeout", "exit"])
+def test_render_process_cleanup(failure: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    在启动前、启动中、读取中断连或遇到超时和非零退出时，回收进程且不返回残片。
+
+    :param failure: 失败的阶段或原因
+    :param monkeypatch: 将子进程替换为可触发回调的对象
+    """
+    signal: Future[None] = Future()
+    job = files.MediaRender(signal)
+    process = Mock(returncode=1 if failure == "exit" else 0)
+    manager = Mock()
+    manager.__enter__ = Mock(return_value=process)
+    manager.__exit__ = Mock(return_value=False)
+
+    def launch(*_args, **_kwargs):
+        """
+        在进程句柄交给任务前模拟断开。
+
+        :param _args: 发给子进程的命令
+        :param _kwargs: 进程输出和工作目录选项
+        :return: 具有上下文退出检查的子进程
+        """
+        if failure == "launch":
+            signal.set_result(None)
+        return manager
+
+    def read(timeout: float) -> tuple[bytes, None]:
+        """
+        在读取过程中模拟超时或断开。
+
+        :param timeout: 透传的原有转码超时
+        :return: 不应交付的部分输出
+        """
+        assert timeout == 45
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired("ffmpeg", timeout)
+        if failure == "running":
+            signal.set_result(None)
+            process.kill.assert_called_once()
+        return b"partial", None
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    process.communicate.side_effect = read
+    if failure == "before":
+        signal.set_result(None)
+    expected = {"timeout": subprocess.TimeoutExpired, "exit": subprocess.CalledProcessError}
+    with pytest.raises(expected.get(failure, InterruptedError)):
+        job.run(["ffmpeg"], None, 45)
+    if failure == "before":
+        manager.__enter__.assert_not_called()
+    else:
+        manager.__exit__.assert_called_once()
+        if failure != "exit":
+            assert process.kill.called
+    if failure in {"before", "launch"}:
+        process.communicate.assert_not_called()
+
+
 def test_render_cache_releases_idle_entries_in_expiry_order(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     先命中的旧条目仍按生成时间过期，回看不续期，最后一项释放后停止唤醒。

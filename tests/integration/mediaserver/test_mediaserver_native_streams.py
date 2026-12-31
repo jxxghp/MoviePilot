@@ -2,7 +2,8 @@
 验证原生播放器按媒体服务器条目优先选流，单文件票据只读取本地媒体。
 """
 
-from contextlib import nullcontext
+import asyncio
+from contextlib import aclosing, nullcontext
 from http.client import HTTPConnection
 from io import BytesIO
 from pathlib import Path
@@ -11,7 +12,7 @@ from unittest.mock import Mock
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from plexapi.video import Movie
 
@@ -301,6 +302,40 @@ def test_library_stream_uses_server_before_local_file(
     assert request.get_stream.call_args.kwargs["headers"]["Range"] == "bytes=2-5"
 
 
+@pytest.mark.asyncio
+async def test_segment_watcher_only_listens_until_response() -> None:
+    """
+    只有分片读取监听断开通知，客户端断开触发回收，正常返回时没有遗留的接收任务。
+    """
+    queue: asyncio.Queue[dict] = asyncio.Queue()
+    scope = {"type": "http", "method": "GET", "query_string": b"segment=1.ts", "app": FastAPI()}
+    for overrides in ({"method": "HEAD"}, {"query_string": b"quality=720.m3u8"}):
+        ignored = Request({**scope, **overrides}, queue.get)
+        async with aclosing(mediaserver.watch_segment(ignored)) as dependency:
+            await anext(dependency)
+            assert not hasattr(ignored.state, "segment_disconnect")
+
+    request = Request(scope, queue.get)
+    async with aclosing(mediaserver.watch_segment(request)) as dependency:
+        await anext(dependency)
+        signal = request.state.segment_disconnect
+        queue.put_nowait({"type": "http.request", "body": b"", "more_body": False})
+        await asyncio.sleep(0)
+        assert queue.empty() and not signal.done()
+        queue.put_nowait({"type": "http.disconnect"})
+        await asyncio.sleep(0)
+        assert not signal.done()
+        await asyncio.wait_for(asyncio.wrap_future(signal), 2)
+
+    complete = Request(scope, queue.get)
+    async with aclosing(mediaserver.watch_segment(complete)) as dependency:
+        await anext(dependency)
+        await asyncio.sleep(0)
+    queue.put_nowait({"type": "http.disconnect"})
+    await asyncio.sleep(0)
+    assert queue.qsize() == 1 and complete.state.segment_disconnect.done()
+
+
 def test_web_hls_binds_original_and_proxies_only_requested_segment(playback_client, monkeypatch):
     """
     保留原画版本与会话，按实际版本时长切片。通过真实回环验证上游范围与会话头，不读取同名文件。
@@ -353,14 +388,20 @@ def test_web_hls_binds_original_and_proxies_only_requested_segment(playback_clie
     client.app.dependency_overrides[mediaserver.verify_media_stream_token] = lambda: TokenPayload(sub=17)
     upstream.get_stream.assert_not_called()
 
-    def convert(command, **options):
+    def convert(_job, command, _directory, timeout):
         """
         代替 FFmpeg 从回环输入定位，验证不向子进程传递密钥、上游地址或文件名。
+
+        :param _job: 本次转码任务
+        :param command: 实际生成的 FFmpeg 参数
+        :param _directory: 可选工作目录
+        :param timeout: 当前命令超时秒数
+        :return: 模拟的分片输出
         """
         assert command[command.index("-ss") + 1] == "6"
         assert float(command[command.index("-t") + 1]) == pytest.approx(2.2)
         assert "1150k" in command and "libx264" in command and "aac" in command
-        assert options["timeout"] == 45 and str(path) not in str(command)
+        assert timeout == 45 and str(path) not in str(command)
         assert "secret-header" not in str(command) and "server_key" not in str(command)
         target = urlsplit(command[command.index("-i") + 1])
         assert target.hostname == "127.0.0.1"
@@ -371,9 +412,9 @@ def test_web_hls_binds_original_and_proxies_only_requested_segment(playback_clie
             assert result.status == 206 and result.read() == b"mote"
         finally:
             connection.close()
-        return SimpleNamespace(stdout=b"video-segment")
+        return b"video-segment"
 
-    monkeypatch.setattr(files.subprocess, "run", convert)
+    monkeypatch.setattr(files.MediaRender, "run", convert)
     rendered = client.get(segment)
     assert rendered.content == b"video-segment" and rendered.headers["content-type"] == "video/mp2t"
     assert chain.get_stream_url.call_args.kwargs["media_source_id"] == "cut"
