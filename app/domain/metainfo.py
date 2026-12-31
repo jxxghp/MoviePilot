@@ -553,16 +553,6 @@ def _meta_from_rust(
     return meta
 
 
-def _is_disc_folder_name(name: str) -> bool:
-    """
-    判断名称是否为多盘原盘的盘片目录（排除带媒体后缀的文件名）。
-    """
-    return (
-        Path(name).suffix.lower() not in get_media_extensions()
-        and normalize_disc_folder_name(name) is not None
-    )
-
-
 def _requires_python_metainfo(
     title: str,
     custom_words: Optional[List[str]] = None,
@@ -571,16 +561,14 @@ def _requires_python_metainfo(
     """
     判断标题或临时识别词是否必须由 Python 解析器处理。
 
-    除媒体身份标签外，季目录全名带年份（如 Season 5 (2026)）和多盘原盘盘片目录也必须由
-    Python 参考解析器处理：Rust 加速器仍未把盘片目录与父目录季号合并。
+    除媒体身份标签外，季目录全名带年份（如 Season 5 (2026)）也必须由
+    Python 参考解析器处理：Rust 加速器仍把拼写出的季名误读为剧集名。
 
     :param title: 原始标题或路径上下文
     :param custom_words: 临时识别词
     :param path_parts: 路径各段名称，仅路径入口传入，用于逐段识别季目录
     :return: 是否必须使用Python解析器
     """
-    if path_parts and _is_disc_folder_name(path_parts[0]):
-        return True
     resolved_words = (
         resolve_custom_words(
             custom_words,
@@ -664,24 +652,25 @@ def MetaInfoPath(path: Path, custom_words: Optional[List[str]] = None, force_vid
     :param path: 路径
     :param custom_words: 自定义识别词列表
     :param force_video: 音频后缀的影视附加轨（如评论音轨）强制按视频解析，用于影视整理场景
+    :return: 合并路径上下文后的媒体元数据
     """
     # 音频文件直接构造音乐元数据，不参与父目录季集合并，影视附加音轨强制走视频解析
-    audio_suffix = path.suffix.lower()
-    if not force_video and audio_suffix in get_audio_extensions():
+    suffix = path.suffix.lower()
+    if not force_video and suffix in get_audio_extensions():
         return MetaMusic(
             org_string=path.name,
             title=path.stem,
-            audio_format=audio_suffix.lstrip(".").upper() or None,
+            audio_format=suffix.lstrip(".").upper() or None,
         ).apply_path_context(path)
-    path_context = " ".join(
-        [path.name, path.parent.name, path.parent.parent.name]
-    )
+    # Rust 尚未处理盘片目录的季号继承，带媒体后缀的分盘文件仍走常规解析。
+    is_disc_folder = normalize_disc_folder_name(path.name) is not None and suffix not in get_media_extensions()
+    path_parts = (path.name, path.parent.name, path.parent.parent.name)
     rust_meta = None
     accelerator = get_metainfo_accelerator()
-    if accelerator and not _requires_python_metainfo(
-        path_context,
+    if accelerator and not is_disc_folder and not _requires_python_metainfo(
+        " ".join(path_parts),
         custom_words,
-        path_parts=(path.name, path.parent.name, path.parent.parent.name),
+        path_parts=path_parts,
     ):
         rust_meta = _meta_from_rust(
             accelerator.parse_metainfo_path(
@@ -692,17 +681,19 @@ def MetaInfoPath(path: Path, custom_words: Optional[List[str]] = None, force_vid
         )
     if rust_meta:
         return rust_meta
-    # 文件元数据，不包含后缀
-    is_disc_folder = _is_disc_folder_name(path.name)
     file_meta = _build_python_meta_info(title=path.name, custom_words=custom_words)
-    if is_disc_folder or should_use_parent_title_for_file_stem(path.stem, path.parent.name, file_meta):
+    parents = [_build_python_meta_info(title=name, custom_words=custom_words) for name in path_parts[1:]]
+    # 只有上级能提供剧集信息时才舍弃盘名，保留电影分盘和已识别剧集自身的标题。
+    inherit_disc_metadata = (
+        is_disc_folder
+        and file_meta.type == MediaType.UNKNOWN
+        and any(parent.type == MediaType.TV for parent in parents)
+    )
+    if inherit_disc_metadata or should_use_parent_title_for_file_stem(path.stem, path.parent.name, file_meta):
         clear_parsed_title_for_parent_merge(file_meta)
-    dir_meta = _build_python_meta_info(title=path.parent.name, custom_words=custom_words)
-    if is_disc_folder or file_meta.type == MediaType.TV or dir_meta.type != MediaType.TV:
-        file_meta.merge(dir_meta)
-    root_meta = _build_python_meta_info(title=path.parent.parent.name, custom_words=custom_words)
-    if is_disc_folder or file_meta.type == MediaType.TV or root_meta.type != MediaType.TV:
-        file_meta.merge(root_meta)
+    for parent in parents:
+        if inherit_disc_metadata or file_meta.type == MediaType.TV or parent.type != MediaType.TV:
+            file_meta.merge(parent)
     return file_meta
 
 

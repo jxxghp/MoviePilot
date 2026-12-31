@@ -1005,8 +1005,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 12134,
-  "edge_sha256": "d6201439e17616ac6ec29deca01a97b69eed77fab87620aa4374f25f6764d12c",
+  "edge_count": 12135,
+  "edge_sha256": "d79e71aa49f5a9d59873116bce898bc18eb8c8c6b3cdebc734feee3203ec11ff",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -9247,6 +9247,7 @@
     "app.modules.filemanager.transhandler -> app.domain",
     "app.modules.filemanager.transhandler -> app.domain.context",
     "app.modules.filemanager.transhandler -> app.domain.meta",
+    "app.modules.filemanager.transhandler -> app.domain.meta.infopath",
     "app.modules.filemanager.transhandler -> app.domain.meta.metabase",
     "app.modules.filemanager.transhandler -> app.domain.meta.metamusic",
     "app.modules.filemanager.transhandler -> app.domain.meta.variant",

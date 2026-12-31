@@ -80,9 +80,8 @@ class TransHandler:
         """
         pass
 
-    @classmethod
+    @staticmethod
     def __get_tv_bluray_dir_path(
-            cls,
             rendered_path: Path,
             source_item: FileItem,
             meta: MetaBase,

@@ -17,7 +17,10 @@ AUXILIARY_CN_STEM_FULLMATCH_RE = re.compile(
 PARENT_LATIN_TITLE_RE = re.compile(r"[A-Za-z]{2,}")
 SEASON_EPISODE_CN_RE = re.compile(r"[第共]\s*[0-9一二三四五六七八九十百零]+\s*[季集话話]")
 # 多盘原盘的盘片目录标记，与整理阶段的盘片目录识别共用同一套规则。
-DISC_FOLDER_RE = re.compile(r"(?:disc|disk|dvd|cd)[\s._-]*0*(\d{1,3})", re.IGNORECASE)
+DISC_FOLDER_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:disc|disk|dvd|cd)[\s._-]*0*(\d{1,3})(?:[^A-Za-z0-9]|$)",
+    re.IGNORECASE,
+)
 SEASON_DISC_FOLDER_RE = re.compile(
     r"(?:^|[^A-Za-z0-9])S\d{1,3}D0*(\d{1,3})(?:[^A-Za-z0-9]|$)",
     re.IGNORECASE,
