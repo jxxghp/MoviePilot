@@ -3,6 +3,7 @@
 """
 
 # -*- coding: utf-8 -*-
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional, Union
@@ -1265,3 +1266,86 @@ def test_subtitle_period_does_not_override_explicit_title_episode(use_rust: bool
     assert meta.begin_episode == 2
     assert meta.end_episode is None
     assert meta.total_episode == 1
+
+
+@pytest.mark.parametrize("use_rust", [True, False])
+@pytest.mark.parametrize(
+    ("disc_name", "parent_name", "expected_season", "expected_name"),
+    [
+        (
+            "DISC01",
+            "Some.Show.S01.2016.1080p.BluRay.AVC.DTS-HD.MA.2.0-GROUP",
+            "S01",
+            "Some Show",
+        ),
+        (
+            "Disc 1",
+            "Some.Show.S01.2016.1080p.BluRay.AVC.DTS-HD.MA.2.0-GROUP",
+            "S01",
+            "Some Show",
+        ),
+        (
+            "S01D01",
+            "Some.Show.S01.2016.1080p.BluRay.AVC.DTS-HD.MA.2.0-GROUP",
+            "S01",
+            "Some Show",
+        ),
+        (
+            "BREAKING_BAD_S01D01",
+            "Breaking.Bad.S01.2008.1080p.BluRay.AVC.DTS-HD.MA.5.1-GKD@Audies",
+            "S01",
+            "Breaking Bad",
+        ),
+        (
+            "Breaking Bad Season 2 - Disk 1",
+            "Breaking.Bad.S02.2009.1080p.BluRay.AVC.DTS-HD.MA.5.1-GKD@Audies",
+            "S02",
+            "Breaking Bad",
+        ),
+    ],
+)
+def test_metainfopath_bluray_disc_folder_inherits_season(
+    use_rust: bool,
+    disc_name: str,
+    parent_name: str,
+    expected_season: str,
+    expected_name: str,
+) -> None:
+    """
+    多盘蓝光原盘的盘片目录应沿用父目录季号，且不把盘名误当成剧名。
+    """
+    path = Path("/downloads/tv") / parent_name / disc_name
+    context = (
+        nullcontext()
+        if use_rust
+        else patch("app.adapters.system.rust.parse_metainfo_path", return_value=None)
+    )
+    with context:
+        meta = MetaInfoPath(path, force_video=True)
+
+    assert meta.type == MediaType.TV
+    assert meta.season == expected_season
+    assert meta.name == expected_name
+
+
+@pytest.mark.parametrize("use_rust", [True, False])
+def test_metainfopath_episode_under_bluray_parent_unchanged(use_rust: bool) -> None:
+    """
+    蓝光原盘父目录下的普通单集文件名识别结果保持不变。
+    """
+    path = Path(
+        "/downloads/tv/Some.Show.S01.2016.1080p.BluRay.AVC.DTS-HD.MA.2.0-GROUP/"
+        "Some.Show.S01E07.mkv"
+    )
+    context = (
+        nullcontext()
+        if use_rust
+        else patch("app.adapters.system.rust.parse_metainfo_path", return_value=None)
+    )
+    with context:
+        meta = MetaInfoPath(path, force_video=True)
+
+    assert meta.type == MediaType.TV
+    assert meta.season == "S01"
+    assert meta.episode == "E07"
+    assert meta.name == "Some Show"

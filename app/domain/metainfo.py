@@ -14,6 +14,7 @@ import regex as re
 from app.domain.meta.customization import CustomizationMatcher, get_customization
 from app.domain.meta.infopath import (
     clear_parsed_title_for_parent_merge,
+    normalize_disc_folder_name,
     should_use_parent_title_for_file_stem,
 )
 from app.domain.meta.metaanime import MetaAnime
@@ -552,6 +553,16 @@ def _meta_from_rust(
     return meta
 
 
+def _is_disc_folder_name(name: str) -> bool:
+    """
+    判断名称是否为多盘原盘的盘片目录（排除带媒体后缀的文件名）。
+    """
+    return (
+        Path(name).suffix.lower() not in get_media_extensions()
+        and normalize_disc_folder_name(name) is not None
+    )
+
+
 def _requires_python_metainfo(
     title: str,
     custom_words: Optional[List[str]] = None,
@@ -560,14 +571,16 @@ def _requires_python_metainfo(
     """
     判断标题或临时识别词是否必须由 Python 解析器处理。
 
-    除媒体身份标签外，季目录全名带年份（如 Season 5 (2026)）也必须由
-    Python 参考解析器处理：Rust 加速器仍把拼写出的季名误读为剧集名。
+    除媒体身份标签外，季目录全名带年份（如 Season 5 (2026)）和多盘原盘盘片目录也必须由
+    Python 参考解析器处理：Rust 加速器仍未把盘片目录与父目录季号合并。
 
     :param title: 原始标题或路径上下文
     :param custom_words: 临时识别词
     :param path_parts: 路径各段名称，仅路径入口传入，用于逐段识别季目录
     :return: 是否必须使用Python解析器
     """
+    if path_parts and _is_disc_folder_name(path_parts[0]):
+        return True
     resolved_words = (
         resolve_custom_words(
             custom_words,
@@ -680,14 +693,15 @@ def MetaInfoPath(path: Path, custom_words: Optional[List[str]] = None, force_vid
     if rust_meta:
         return rust_meta
     # 文件元数据，不包含后缀
+    is_disc_folder = _is_disc_folder_name(path.name)
     file_meta = _build_python_meta_info(title=path.name, custom_words=custom_words)
-    if should_use_parent_title_for_file_stem(path.stem, path.parent.name, file_meta):
+    if is_disc_folder or should_use_parent_title_for_file_stem(path.stem, path.parent.name, file_meta):
         clear_parsed_title_for_parent_merge(file_meta)
     dir_meta = _build_python_meta_info(title=path.parent.name, custom_words=custom_words)
-    if file_meta.type == MediaType.TV or dir_meta.type != MediaType.TV:
+    if is_disc_folder or file_meta.type == MediaType.TV or dir_meta.type != MediaType.TV:
         file_meta.merge(dir_meta)
     root_meta = _build_python_meta_info(title=path.parent.parent.name, custom_words=custom_words)
-    if file_meta.type == MediaType.TV or root_meta.type != MediaType.TV:
+    if is_disc_folder or file_meta.type == MediaType.TV or root_meta.type != MediaType.TV:
         file_meta.merge(root_meta)
     return file_meta
 
