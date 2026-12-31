@@ -758,20 +758,28 @@ class TrimeMedia:
         """
         将原始偏移映射为飞牛页号。偏移未对齐时最多再取一页补齐本次窗口。
 
-        :param target: 媒体库或父目录标识
+        :param target: 媒体库或父目录标识，空值表示全部媒体库
         :param keyword: 已去除首尾空格的关键词
         :param start: 原始列表的零基偏移
         :param limit: 页大小
         :return: 过滤前页面和可见总数下界，请求失败时返回空
         """
         assert self._api is not None
+        api = self._api
         if keyword:
-            results = self._api.search_list(keywords=keyword)
+            results = api.search_list(keywords=keyword)
             return (results[start:start + limit], len(results)) if results is not None else None
-        if not target:
-            return [], 0
         page, skip = divmod(start, limit)
-        current = self._api.item_list(guid=target, page=page + 1, page_size=limit)
+        def fetch(page_number: int) -> Optional[list[fnapi.Item]]:
+            """按页号取一页原始条目，全部媒体库时保持相同的类型筛选。"""
+            if target:
+                return api.item_list(guid=target, page=page_number, page_size=limit)
+            # 未指定媒体库与父节点时省略祖先条件，返回全部媒体库下的电影与剧集。
+            return api.item_list(
+                types=[fnapi.Type.MOVIE, fnapi.Type.TV], page=page_number, page_size=limit
+            )
+
+        current = fetch(page + 1)
         if current is None:
             return None
         total = page * limit + len(current)
@@ -779,10 +787,53 @@ class TrimeMedia:
             return current[skip:], total
         if not skip:
             return current, total + 1
-        following = self._api.item_list(guid=target, page=page + 2, page_size=limit)
+        following = fetch(page + 2)
         if following is None:
             return None
         return current[skip:] + following[:skip], total + len(following) + int(len(following) == limit)
+
+    def __browse_nested_parent(
+        self,
+        parent_id: str,
+        *,
+        item_type: Optional[str],
+        start_index: int,
+        limit: int,
+    ) -> Optional[_SchemaMediaServerBrowsePage]:
+        """
+        按剧集或季父节点浏览子条目。
+
+        飞牛的 item/list 接口不接受剧集与季标识，改用 season/list 与
+        episode/list 接口后本地分页。
+
+        :param parent_id: 剧集或季条目标识
+        :param item_type: 逗号分隔的类型过滤条件
+        :param start_index: 零基分页偏移
+        :param limit: 单页数量上限
+        :return: 分页浏览结果；父节点不是剧集或季时返回 None
+        """
+        rows = self.get_seasons(parent_id)
+        if not rows:
+            rows = self.get_season_episodes("", season_id=parent_id)
+        if not rows:
+            return None
+        wanted = {part.strip().casefold() for part in (item_type or "").split(",") if part.strip()}
+        if wanted:
+            rows = [
+                row for row in rows
+                if not wanted.isdisjoint((row.item_type.casefold(), (row.media_type or "").casefold()))
+            ]
+        page = rows[start_index:start_index + limit]
+        total = len(rows)
+        next_index = start_index + len(page)
+        return _SchemaMediaServerBrowsePage(
+            items=page,
+            total_count=total,
+            start_index=start_index,
+            limit=limit,
+            has_more=next_index < total,
+            next_start_index=next_index if next_index < total else None,
+        )
 
     def browse_items(
         self,
@@ -822,6 +873,15 @@ class TrimeMedia:
             return None
         safe_start = max(0, int(start_index))
         safe_limit = max(1, min(int(limit), 100))
+        if parent_id:
+            nested = self.__browse_nested_parent(
+                str(parent_id),
+                item_type=item_type,
+                start_index=safe_start,
+                limit=safe_limit,
+            )
+            if nested is not None:
+                return nested
         page = self._browse_page(parent_id or library_id or "", (keyword or "").strip(), safe_start, safe_limit)
         if page is None:
             return None
