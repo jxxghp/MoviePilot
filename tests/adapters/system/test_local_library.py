@@ -11,7 +11,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import ContextVar
 from threading import BoundedSemaphore, Event
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -509,6 +509,33 @@ def test_smb_input_seek_interrupts_slow_receiver(video, monkeypatch: pytest.Monk
     assert positions[0] == 0 and 0 < positions[1] < size and handle.closed
 
 
+@pytest.mark.parametrize("support", ["native", "missing", "rejected", "disabled"])
+def test_linux_input_limits_unsent_bytes(monkeypatch: pytest.MonkeyPatch, support: str) -> None:
+    """
+    Linux 优先限制未发送的字节。选项缺失或系统拒绝时不再把总发送缓冲压到 16 KiB。
+
+    :param monkeypatch: 隔离平台选项，不修改系统套接字
+    :param support: 正常支持、缺少选项、只拒绝首选项或拒绝所有调整
+    """
+    import socket
+
+    from app.adapters.system import mediainput
+
+    options = SimpleNamespace(IPPROTO_TCP=socket.IPPROTO_TCP, SOL_SOCKET=socket.SOL_SOCKET, SO_SNDBUF=socket.SO_SNDBUF)
+    if support != "missing":
+        options.TCP_NOTSENT_LOWAT = 25
+    monkeypatch.setattr(mediainput, "_LINUX_INPUT", True)
+    monkeypatch.setattr(mediainput, "socket", options)
+    connection = Mock(spec=socket.socket)
+    if support in ("rejected", "disabled"):
+        connection.setsockopt.side_effect = [OSError(), OSError() if support == "disabled" else None]
+    mediainput._limit_read_ahead(connection)
+    expected = [] if support == "missing" else [call(socket.IPPROTO_TCP, 25, 16 * 1024)]
+    if support != "native":
+        expected.append(call(socket.SOL_SOCKET, socket.SO_SNDBUF, 64 * 1024))
+    assert connection.setsockopt.call_args_list == expected
+
+
 @pytest.mark.parametrize("can_tune", [True, False])
 def test_smb_input_seeks_and_closes(video, monkeypatch: pytest.MonkeyPatch, can_tune: bool) -> None:
     """
@@ -523,7 +550,7 @@ def test_smb_input_seeks_and_closes(video, monkeypatch: pytest.MonkeyPatch, can_
     from socket import SO_SNDBUF, SOL_SOCKET, socket
     from urllib.parse import urlsplit
 
-    from app.adapters.system import readonlystorage
+    from app.adapters.system import mediainput, readonlystorage
     from app.adapters.system.mediainput import smb_input
     from app.schemas.file import FileItem
     from app.schemas.system import StorageConf
@@ -542,6 +569,8 @@ def test_smb_input_seeks_and_closes(video, monkeypatch: pytest.MonkeyPatch, can_
                 raise OSError("系统保留默认发送缓冲")
         return original(connection, level, option, value, *args)
 
+    # 验证非 Linux 平台仍使用原缓冲大小，拒绝调整也不影响回环路径和字节范围校验。
+    monkeypatch.setattr(mediainput, "_LINUX_INPUT", False)
     monkeypatch.setattr(socket, "setsockopt", configure)
     handle = BytesIO(b"0123456789")
     directory = readonlystorage.StorageDirectory("nas", "smb", path.parent)

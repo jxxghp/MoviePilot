@@ -4,20 +4,39 @@
 
 import re
 import select
+import socket
+import sys
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, closing, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from secrets import token_urlsafe
-from socket import SO_SNDBUF, SOL_SOCKET, socket, socketpair
 from threading import Event
 from typing import Any, Optional
 
 from app.adapters.system.readonlystorage import StorageDirectory
 from app.runtime.thread import ThreadHelper
 
-# 限制回环写队列，让 SMB 读取跟随解码进度。共享端仍按大块读取，避免增加网络往返。
-_INPUT_SEND_BUFFER = 16 * 1024
+# Linux 上过小的总发送缓冲会让回环写入频繁停顿，优先单独限制尚未发出的字节。
+_LINUX_INPUT = sys.platform == "linux"
+_INPUT_PENDING_BYTES = 16 * 1024
+
+
+def _limit_read_ahead(connection: socket.socket) -> None:
+    """
+    让上游预读跟随解码进度，仅调整当前媒体子进程的回环连接。
+
+    Linux 优先保留内核对已发出数据的缓冲管理。缺少选项时留出较大的回环发送空间，
+    其余平台沿用原有缓冲大小。系统拒绝调节时仍可正常取流。
+
+    :param connection: 已校验请求路径和字节范围的子进程连接
+    """
+    if _LINUX_INPUT and (lowat := getattr(socket, "TCP_NOTSENT_LOWAT", None)) is not None:
+        with suppress(OSError):
+            connection.setsockopt(socket.IPPROTO_TCP, lowat, _INPUT_PENDING_BYTES)
+            return
+    with suppress(OSError):
+        connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 64 * 1024 if _LINUX_INPUT else _INPUT_PENDING_BYTES)
 
 
 def _input_range(header: Optional[str], size: int) -> Optional[tuple[int, int]]:
@@ -36,7 +55,7 @@ def _input_range(header: Optional[str], size: int) -> Optional[tuple[int, int]]:
     return (start, end) if start <= end else None
 
 
-def _write_block(connection: socket, server: HTTPServer, stopped: Event, block: bytes) -> bool:
+def _write_block(connection: socket.socket, server: HTTPServer, stopped: Event, block: bytes) -> bool:
     """
     区分正常解码背压与新定位。只有新请求到达或任务结束才终止旧读取。
 
@@ -61,18 +80,18 @@ def _write_block(connection: socket, server: HTTPServer, stopped: Event, block: 
 
 
 @contextmanager
-def _shutdown_signal() -> Iterator[tuple[socket, socket]]:
+def _shutdown_signal() -> Iterator[tuple[socket.socket, socket.socket]]:
     """
     为单次媒体任务创建可与监听端口一起等待的本机通道，异常退出时一并回收。
 
     :yields: 读端供输入线程等待，主线程关闭写端即可唤醒空闲读者
     """
-    reader, writer = socketpair()
+    reader, writer = socket.socketpair()
     with reader, writer:
         yield reader, writer
 
 
-def _serve_input(server: HTTPServer, signal: socket) -> None:
+def _serve_input(server: HTTPServer, signal: socket.socket) -> None:
     """
     等待新定位或任务结束，收到退出信号时优先停止，不定时轮询。
 
@@ -181,9 +200,7 @@ def media_input(
                     if _input_range(byte_range, size) != (start, end):
                         self.send_error(416)
                         return
-                    # 只调整子进程的回环连接，系统拒绝时保留默认缓冲。
-                    with suppress(OSError):
-                        self.connection.setsockopt(SOL_SOCKET, SO_SNDBUF, _INPUT_SEND_BUFFER)
+                    _limit_read_ahead(self.connection)
                     self.send_response(206 if header else 200)
                     self.send_header("Accept-Ranges", "bytes")
                     if header:
