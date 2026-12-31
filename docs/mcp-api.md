@@ -57,3 +57,7 @@ sort_by 支持 count、average_rating、plugin_name、plugin_author、repo_url�
 返回 items、total、revision 和 stale。首屏 options 包含 authors、labels、repos 和独立的 updates。
 revision 变化时从首页重查。refresh 重新投影当前索引，force 重新拉取上游。刷新失败时优先使用
 同一配置下的持久化快照并标记 stale。安装与来源选择仍使用实时库存。原 plugin.market 契约保持不变。
+
+## 订阅分页分块版本
+
+浏览器的 `GET /api/v1/subscribe/page` 默认返回完整分页。可选 `blocks=v1` 获取每 24 条记录一组的有序 `block_versions`。同一账号、相同分页和筛选排序条件下刷新时，可传 `blocks=v1.<版本1>.<版本2>`。版本在权限过滤和运行状态补齐后生成。`items` 依次返回有变化的整组，未变化的组沿用对应位置原数据，按最新版本数量及 `total` 丢弃尾部多余记录。缺少本地数据时重新请求完整分页。旧服务没有 `block_versions` 时按完整响应处理。

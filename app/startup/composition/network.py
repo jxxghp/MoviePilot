@@ -594,8 +594,16 @@ class _SystemHttpAdapter:
 
 class _SystemEnvironmentAdapter:
     """
-    把 SystemUtils 收窄为系统链容器环境判断端口。
+    为系统链提供容器探测与单次插件快照的复制策略。
     """
+
+    def snapshot_copier(self) -> Callable[[str, str], str]:
+        """
+        创建只在一个插件快照内部复用相同文件的复制函数。
+
+        :return: 单次备份专用的复制函数
+        """
+        return SystemUtils.snapshot_copier()
 
     def is_docker(self) -> bool:
         """

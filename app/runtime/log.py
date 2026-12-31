@@ -555,32 +555,35 @@ def wrap_for_plugin_instance(
 
 
 class _ArchiveHandler(RotatingFileHandler):
-    """主程序和插件保留原轮转份数。兼容升级前明文归档，压缩失败时保留完整明文。"""
+    """
+    主程序和插件保留原轮转份数。兼容升级前明文归档，压缩失败时保留完整明文。
+    """
 
     def doRollover(self) -> None:
-        """按相同序号移动两种历史格式，仅压缩刚关闭的文件，避免重写已有归档。"""
-        if self.backupCount <= 0:
-            super().doRollover()
-            return
-        if self.stream:
-            self.stream.close()
-            self.stream = None
+        """
+        按相同序号移动两种历史格式，仅压缩刚关闭的文件，避免重写已有归档。
+        """
+        if self.backupCount > 0:
+            # 标准处理器只在存在上一个明文序号时才覆盖末档，压缩归档会留下明文空档。
+            Path(f"{self.baseFilename}.{self.backupCount}").unlink(missing_ok=True)
         for number in range(self.backupCount, 0, -1):
-            for suffix in ("", ".gz"):
-                source = Path(f"{self.baseFilename}.{number}{suffix}")
-                if number == self.backupCount:
-                    source.unlink(missing_ok=True)
-                elif source.is_file() and not source.is_symlink():
-                    source.replace(f"{self.baseFilename}.{number + 1}{suffix}")
-        archive = Path(self.baseFilename + ".1")
-        self.rotate(self.baseFilename, str(archive))
-        if not self.delay:
-            self.stream = self._open()
-        self._compress(archive)
+            source = Path(f"{self.baseFilename}.{number}.gz")
+            if number == self.backupCount:
+                source.unlink(missing_ok=True)
+            elif source.is_file() and not source.is_symlink():
+                source.replace(f"{self.baseFilename}.{number + 1}.gz")
+        # 由标准处理器完成流的关闭、明文轮转和延迟重新打开。
+        super().doRollover()
+        if self.backupCount > 0:
+            self._compress(Path(self.baseFilename + ".1"))
 
     @staticmethod
     def _compress(archive: Path) -> None:
-        """低压缩级别流式写入同目录临时文件，保持修改时间与下载顺序。"""
+        """
+        低压缩级别流式写入同目录临时文件，保持修改时间与下载顺序。
+
+        :param archive: 已关闭的明文轮转文件
+        """
         temporary = None
         try:
             if archive.is_symlink():
