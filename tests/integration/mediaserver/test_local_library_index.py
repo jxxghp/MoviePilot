@@ -596,3 +596,47 @@ def test_publication_streams_verified_directory_parts(catalog: SimpleNamespace, 
     assert state._part(prefix, slot).write(b"{}")
     with pytest.raises(OSError, match="不可用"):
         list(tree.publication_directories())
+
+
+def test_incremental_directory_parts_match_full_publication(catalog: SimpleNamespace,
+                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    增量发布仅编码变更所在分块，删除、同块冲突和未变化块损坏时仍与全量一致。
+
+    :param catalog: 隔离的媒体根目录
+    :param monkeypatch: 统计实际编码行数
+    """
+    root = catalog.root
+    stamp = (0, 1, 2, 3, 4)
+    paths = tuple(root / str(i) for i in range(600))
+    rows = {p: files.DirectorySnapshot(stamp, (), {p / "a.mp4": 1}, {}, {}) for p in paths}
+    rows[root] = files.DirectorySnapshot(stamp, paths, {}, {}, {})
+    state = files._DirectoryState(root, "parts", partitioned=True)
+    state.publish(rows)
+    state.release()
+    encode = Mock(wraps=files._DirectoryState._row)
+    monkeypatch.setattr(files._DirectoryState, "_row", staticmethod(encode))
+    candidate = state.stage()
+    candidate.publish(rows, changed=frozenset())
+    assert candidate.version is state.version and not encode.called
+    removed, updated = paths[:2]
+    new = rows.copy()
+    del new[removed]
+    new[updated] = replace(new[updated], videos={updated / "b.mp4": 2})
+    new[root] = replace(new[root], children=paths[1:])
+    changed = frozenset({root, removed, updated})
+    prefixes = {files.identity(str(path))[:2] for path in changed}
+    candidate = state.stage()
+    candidate.publish(new, changed=changed)
+    assert encode.call_count == sum(files.identity(str(path))[:2] in prefixes for path in new)
+    candidate.release()
+    assert state.restore() == rows and candidate.restore() == new
+    full = files._DirectoryState(root, "full", partitioned=True)
+    full.publish(new)
+    assert full.checkpoint()["digest"] == candidate.checkpoint()["digest"]
+    prefix, slot, _ = next(part for part in candidate.checkpoint()["parts"] if part[0] not in prefixes)
+    assert candidate._part(prefix, slot).write(b"{}")
+    repaired = candidate.stage()
+    repaired.publish(new, changed=frozenset())
+    repaired.release()
+    assert repaired.restore() == new

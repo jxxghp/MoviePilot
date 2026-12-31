@@ -1000,11 +1000,12 @@ class _DirectoryState:
         self._destination = None
         return self
 
-    def publish(self, entries: dict[Path, DirectorySnapshot]) -> None:
+    def publish(self, entries: dict[Path, DirectorySnapshot], *, changed: frozenset[Path] | None = None) -> None:
         """
         以不可变回执替换旧目录，目录变化才切换版本。缓存故障不能阻止当次扫描。
 
         :param entries: 完整、身份已验证的清单，空字典表示根目录已失效
+        :param changed: 从当前完整清单实际比较得到的增删改路径，跨代或无法比较时重新编码全部分块
         """
         if not entries:
             self.version = object()
@@ -1013,7 +1014,7 @@ class _DirectoryState:
             self._parts = None
             return
         if self._partitioned:
-            self._publish_parts(entries)
+            self._publish_parts(entries, changed)
             return
         data = to_json({identity(str(path)): self._row(entry) for path, entry in entries.items()})
         digest = hashlib.sha256(data).digest()
@@ -1046,16 +1047,28 @@ class _DirectoryState:
         """
         return index_cache(self.root, f"{self._category}-part-{prefix}-{slot}")
 
-    def _publish_parts(self, entries: dict[Path, DirectorySnapshot]) -> None:
+    def _publish_parts(self, entries: dict[Path, DirectorySnapshot], changed: frozenset[Path] | None) -> None:
         """
-        每次仅编码一个目录分块，全部写成功后才形成可持久化的目录回执。
+        仅重编码变化或无法核验的目录分块。复用前仍须校验原文件，避免发布前丢失缓存。
+
+        :param entries: 本轮完整目录
+        :param changed: 已核对的同代差异，不能直接使用上游的刷新提示
         """
+        previous = self._parts or {}
+        reuse = {}
+        if previous and self._digest and changed is not None and len(changed) < len(entries):
+            dirty = {identity(str(path))[:2] for path in changed}
+            reuse = {key: (slot, digest) for key, (slot, digest) in previous.items()
+                     if key not in dirty and self._part(key, slot).verified(digest)}
+            if not changed and len(reuse) == len(previous):
+                self._destination = None
+                return
         buckets: dict[str, list[tuple[str, Path]]] = defaultdict(list)
         for path in entries:
             key = identity(str(path))
-            buckets[key[:2]].append((key, path))
-        previous = self._parts or {}
-        parts: dict[str, tuple[int, bytes]] = {}
+            if key[:2] not in reuse:
+                buckets[key[:2]].append((key, path))
+        parts: dict[str, tuple[int, bytes]] = reuse
         for prefix, bucket in sorted(buckets.items()):
             data = to_json({key: [str(path.relative_to(self.root)), self._row(entries[path])]
                             for key, path in sorted(bucket)})
@@ -1072,6 +1085,7 @@ class _DirectoryState:
                     self.stamp, self.count = entries[self.root].stamp, len(entries)
                     return
                 parts[prefix] = slot, digest
+        parts = dict(sorted(parts.items()))
         digest = hashlib.sha256(to_json([(key, value[1].hex()) for key, value in parts.items()])).digest()
         if digest != self._digest:
             self.version = object()
@@ -1890,7 +1904,7 @@ class StorageTree(_SnapshotReader):
             with self._lock:
                 self._record_directory_changes(previous, current)
                 before = self._state.version
-                self._state.publish(current)
+                self._state.publish(current, changed=self._changed_directories)
                 if self._state.version is before:
                     self._state.release()
                 self._complete = True

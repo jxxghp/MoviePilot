@@ -1272,6 +1272,18 @@ class _LibraryIndex:
             self._checkpoint.confirm()
 
     @staticmethod
+    def _metadata_parent(path: Path) -> Path:
+        """
+        返回季目录或蓝光流依赖的元数据目录，增量判断与签名使用相同边界。
+
+        :param path: 实际媒体所在目录
+        :return: 上层作品目录
+        """
+        if path.name.upper() == "STREAM" and path.parent.name.upper() == "BDMV":
+            return path.parent.parent
+        return path.parent
+
+    @staticmethod
     def _signature(path: Path, directories: dict[Path, files.DirectorySnapshot]) -> str:
         """
         只比较影响本目录卡片的媒体、描述和图片。季目录依赖父级整剧信息，蓝光依赖光盘目录。
@@ -1281,8 +1293,7 @@ class _LibraryIndex:
         :return: 可跨进程比较的卡片来源摘要
         """
         entry = directories[path]
-        parent = path.parent.parent if path.name.upper() == "STREAM" and path.parent.name.upper() == "BDMV" else path.parent
-        owner = directories.get(parent)
+        owner = directories.get(_LibraryIndex._metadata_parent(path))
         return files.identity(str(path), [(p.name, modified) for p, modified in entry.videos.items()],
                               entry.sidecars, entry.metadata, owner.sidecars if owner else None,
                               owner.metadata if owner else None)
@@ -1398,7 +1409,8 @@ class _LibraryIndex:
                 if not directories or not tree.readable():
                     raise OSError("未能读取完整目录")
                 previous, verified = self._previous_groups()
-                snapshot = self._build(directories, progress, previous)
+                changed = candidate.directory_changes(self._version) if verified and candidate is not None else None
+                snapshot = self._build(directories, progress, previous, changed)
                 if verified and candidate is not None:
                     self._bind_directory_delta(snapshot, candidate, previous)
                 del previous
@@ -1431,13 +1443,15 @@ class _LibraryIndex:
         snapshot.directory_delta = self._pages.fingerprint, frozenset(dirty), works
 
     def _build(self, directories: dict[Path, files.DirectorySnapshot],
-               progress: Callable[[float, str], None] | None, previous: dict[Path, _Cards]) -> _Index:
+               progress: Callable[[float, str], None] | None, previous: dict[Path, _Cards],
+               changed: frozenset[Path] | None = None) -> _Index:
         """
         增量构建变更目录的卡片。合并之前的版本、父子关系和重名标识按最新完整清单重新汇总。
 
         :param directories: 当前验证过的目录清单
         :param progress: 同步任务进度回调
         :param previous: 上一代完整快照中未聚合的目录卡片
+        :param changed: 同代目录差异，缺失时重新比对全部卡片签名
         :return: 尚未写入成员历史的完整快照
         """
         def metadata_progress(done: int, total: int) -> None:
@@ -1455,11 +1469,13 @@ class _LibraryIndex:
             if progress and is_local_scan_stopped():
                 raise LocalScanStopped()
             if entry.videos:
-                signature = self._signature(path, directories)
                 group = previous.get(path)
-                if not group or group.signature != signature:
-                    group = _Cards(self._folder, entry.videos, sidecars)
-                    group.signature = signature
+                if (not group or not group.signature or changed is None or path in changed
+                        or self._metadata_parent(path) in changed):
+                    signature = self._signature(path, directories)
+                    if not group or group.signature != signature:
+                        group = _Cards(self._folder, entry.videos, sidecars)
+                        group.signature = signature
                 groups[path] = group
             if progress and (number % 128 == 0 or number == len(directories)):
                 progress(0.6 + 0.4 * number / len(directories), f"整理条目（{number}/{len(directories)}）")

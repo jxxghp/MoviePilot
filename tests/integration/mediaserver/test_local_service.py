@@ -2241,8 +2241,11 @@ def test_incremental_episode_reuses_committed_cards(standalone: SimpleNamespace,
         return write(cache, data)
 
     monkeypatch.setattr(library.IndexCache, "write", record)
+    signatures = Mock(wraps=library._LibraryIndex._signature)
+    monkeypatch.setattr(library._LibraryIndex, "_signature", staticmethod(signatures))
     target.touch()
     state.chain.refresh_local_paths({target})
+    assert [call.args[0] for call in signatures.call_args_list] == [target.parent]
     assert parsed.call_count == 2 and all(call.args[0].parent == target.parent for call in parsed.call_args_list)
     assert len(writes) <= 4
     _restart_library(state, monkeypatch)
