@@ -480,7 +480,10 @@ class SubscribePage(BaseModel):
     支持服务端筛选、搜索与排序的订阅分页响应。
     """
 
-    items: List[Subscribe] = Field(default_factory=list, description="当前页订阅列表")
+    items: List[Subscribe] = Field(default_factory=list, description="默认返回全页，协商增量后仅返回版本不同的分组")
+    block_versions: Optional[List[str]] = Field(
+        default=None, exclude_if=lambda value: value is None, description="协商增量时每 24 条的有序版本列表",
+    )
     total: int = Field(default=0, ge=0, description="当前筛选条件下的订阅总数")
     page: int = Field(default=1, ge=1, description="当前页码，从 1 开始")
     count: int = Field(default=24, ge=1, description="每页最多返回的订阅数")
