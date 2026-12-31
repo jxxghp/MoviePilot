@@ -117,6 +117,7 @@ class DownloadTaskOwner(_DownloadOwnerBase):
             start_torrents=self.start_torrents,
             stop_torrents=self.stop_torrents,
             remove_torrents=self.remove_torrents,
+            owned_task_keys=getattr(self.download_history_repository, "owned_task_keys", None),
             get_owned_tasks=getattr(self.download_history_repository, "get_owned_tasks", None),
         )
 

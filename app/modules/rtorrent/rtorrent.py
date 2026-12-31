@@ -4,6 +4,7 @@ rTorrent XML-RPC 客户端及 SCGI 传输，负责下载器响应映射。
 
 import http.client
 import io
+import re
 import socket
 import traceback
 import xmlrpc.client
@@ -119,6 +120,13 @@ def _rpc_integer(value: object) -> int:
     if not isinstance(value, (str, bytes, bytearray, int, float)):
         raise TypeError("rTorrent response field must be convertible to int")
     return int(value)
+
+
+def _complete(whole: object, partial: object, completed: object) -> bool:
+    """
+    全部完成或选中的文件确有数据且全部完成，未选择任何文件的空任务除外。
+    """
+    return _rpc_number(whole) == 1 or (_rpc_number(partial) == 1 and _rpc_number(completed) > 0)
 
 
 class SCGITransport(xmlrpc.client.Transport):
@@ -290,35 +298,61 @@ class Rtorrent:
         self._proxy = self.__login_rtorrent()
 
     def _selected_rows(self, fields: list[str], hashes: set[str], tags: set[str],
-                       transfer: bool) -> Iterator[Sequence[object]]:
+                       completed: bool | None) -> Iterator[Sequence[object]]:
         """
         用哈希和标签筛选大列表，稀疏命中时分批获取详情。旧服务端可回到原多调用。
         """
         proxy = self._proxy
         if not proxy:
             raise ConnectionError("下载器未连接")
-        if hashes or tags or transfer:
-            summary = proxy.d.multicall2("", "main", "d.hash=", "d.custom1=")
-            selected = []
-            for row in _rpc_rows(summary):
-                if len(row) == len(fields):
-                    yield from _rpc_rows(summary)
-                    return
-                key, labels = _rpc_text(row[0]), _rpc_text(row[1])
-                values = {label.strip() for label in labels.split(",") if label.strip()}
-                if (not hashes or key.upper() in hashes) and tags <= values and not (transfer and "已整理" in values):
-                    selected.append(key)
+        if hashes and len(hashes) <= 32 and all(re.fullmatch("[A-F0-9]{40}", key) for key in hashes):
+            try:
+                yield from self._details(fields, sorted(hashes))
+                return
+            except xmlrpc.client.Fault:
+                # 不支持 system.multicall 或目标在查询期间删除，以主视图重新确认。
+                pass
+        if hashes or tags or completed is not None:
+            columns = ["d.hash=", "d.custom1="]
+            if completed is not None:
+                columns.extend(("d.complete=", "d.is_partially_done=", "d.completed_bytes="))
+            summary = proxy.d.multicall2("", "main", *columns)
+            if not isinstance(summary, (list, tuple)):
+                raise TypeError("rTorrent multicall response must be an array")
+            if summary and isinstance(summary[0], (list, tuple)) and len(summary[0]) == len(fields):
+                yield from _rpc_rows(summary)
+                return
+            selected = list(self._select_hashes(summary, hashes, tags, completed))
             if not selected:
                 return
-            if len(selected) <= 512:
+            # 摘要已完成筛选，释放后再取详情。密集命中时避免数百次 RPC。
+            sparse = len(selected) * 4 <= len(summary)
+            del summary
+            if len(selected) <= 512 or sparse:
                 try:
                     yield from self._details(fields, selected)
                     return
                 except xmlrpc.client.Fault:
                     # 已产生的结果在消费端按哈希去重。
                     pass
-            del summary, selected
+            del selected
         yield from _rpc_rows(proxy.d.multicall2("", "main", *fields))
+
+    @staticmethod
+    def _select_hashes(summary: object, hashes: set[str], tags: set[str], completed: bool | None) -> Iterator[str]:
+        """
+        精简字段先排除无关任务，部分选集仍按已完成的实际字节数判断，旧两列响应延后复核。
+        """
+        for row in _rpc_rows(summary):
+            key, labels = _rpc_text(row[0]), _rpc_text(row[1])
+            values = {label.strip() for label in labels.split(",") if label.strip()}
+            if (hashes and key.upper() not in hashes) or not tags <= values:
+                continue
+            if completed and "已整理" in values:
+                continue
+            if completed is not None and len(row) == 5 and _complete(row[2], row[3], row[4]) != completed:
+                continue
+            yield key
 
     def _details(self, fields: list[str], hashes: list[str]) -> Iterator[Sequence[object]]:
         """
@@ -357,74 +391,88 @@ class Rtorrent:
         if not self._proxy:
             return [], True
         try:
-            # 使用d.multicall2获取种子列表
-            fields = [
-                "d.hash=",
-                "d.name=",
-                "d.size_bytes=",
-                "d.completed_bytes=",
-                "d.down.rate=",
-                "d.up.rate=",
-                "d.state=",
-                "d.complete=",
-                "d.directory=",
-                "d.custom1=",
-                "d.is_active=",
-                "d.is_open=",
-                "d.ratio=",
-                "d.base_path=",
-                "d.is_partially_done=",
-            ]
-            hashes = {ids.upper()} if isinstance(ids, str) and ids else {key.upper() for key in ids or ()}
-            required = {t.strip() for t in tags.split(",")} if isinstance(tags, str) and tags else set(tags or [])
-            torrents: list[TorrentData] = []
-            seen: set[str] = set()
-            for r in self._selected_rows(fields, hashes, required, transfer):
-                key = _rpc_text(r[0]).upper()
-                if key in seen or (hashes and key not in hashes):
-                    continue
-                labels = {label.strip() for label in _rpc_text(r[9]).split(",") if label.strip()}
-                if not required <= labels or (transfer and "已整理" in labels):
-                    continue
-                seen.add(key)
-                torrent: TorrentData = {
-                    "hash": _rpc_text(r[0]),
-                    "name": _rpc_text(r[1]),
-                    "total_size": _rpc_number(r[2]),
-                    "completed": _rpc_number(r[3]),
-                    "dlspeed": _rpc_number(r[4]),
-                    "upspeed": _rpc_number(r[5]),
-                    "state": _rpc_number(r[6]),
-                    "complete": _rpc_number(r[7]),
-                    "save_path": _rpc_text(r[8]),
-                    "tags": _rpc_text(r[9]),
-                    "is_active": _rpc_number(r[10]),
-                    "is_open": _rpc_number(r[11]),
-                    "ratio": _rpc_integer(r[12]) / 1000.0 if r[12] else 0,
-                    "progress": 0,
-                    "content_path": _rpc_optional_text(r[13]),
-                }
-                if torrent["total_size"] > 0:
-                    torrent["progress"] = (
-                        torrent["completed"] / torrent["total_size"] * 100
-                    )
-                else:
-                    torrent["progress"] = 0
-                # rTorrent 的 d.complete 只在整个种子的全部分块都完成时才为 1（libtorrent FileList::is_done）。
-                # 只选了部分文件的任务，选中部分下完后只有 d.is_partially_done 为 1（需要的分块已全部完成），
-                # d.complete 一直是 0：不合成的话，只下几集的任务永远进不了下载器整理。没有任何已下载数据时
-                # （例如全部文件都设为不下载）不算完成。
-                # 进度仍按全部数据计算，不改成 100：未选中的文件可能因与选中文件共用分块被写入部分数据，工作流
-                # "下载完成后整理整个目录"、移动整理后删除任务等按进度 100 判断"目录里的文件都已下完"的地方
-                # 不能把这类任务当成已下完。
-                if torrent["complete"] != 1 and _rpc_number(r[14]) == 1 and torrent["completed"] > 0:
-                    torrent["complete"] = 1
-
-                torrents.append(torrent)
-            return torrents, False
+            return list(self.iter_torrents(ids, tags, transfer)), False
         except Exception as err:
             logger.error(f"获取种子列表出错：{str(err)}")
             return [], True
+
+    def iter_transfer(self, tags: str | None) -> Iterator[TorrentData]:
+        """
+        详情返回后再次确认选中部分已完成，再交付整理。
+        """
+        for row in self.iter_torrents(None, tags, True):
+            if row["complete"] == 1:
+                yield row
+
+    def iter_torrents(self, ids: str | list[str] | None, tags: str | list[str] | None,
+                      transfer: bool, *, downloading: bool = False) -> Iterator[TorrentData]:
+        """
+        逐批校验并转换 RPC 返回值，不额外保留整张任务字典列表。
+        """
+        # 使用d.multicall2获取种子列表
+        fields = [
+            "d.hash=",
+            "d.name=",
+            "d.size_bytes=",
+            "d.completed_bytes=",
+            "d.down.rate=",
+            "d.up.rate=",
+            "d.state=",
+            "d.complete=",
+            "d.directory=",
+            "d.custom1=",
+            "d.is_active=",
+            "d.is_open=",
+            "d.ratio=",
+            "d.base_path=",
+            "d.is_partially_done=",
+        ]
+        hashes = {ids.upper()} if isinstance(ids, str) and ids else {key.upper() for key in ids or ()}
+        required = {t.strip() for t in tags.split(",")} if isinstance(tags, str) and tags else set(tags or [])
+        seen: set[str] = set()
+        completed = False if downloading else True if transfer else None
+        for r in self._selected_rows(fields, hashes, required, completed):
+            key = _rpc_text(r[0]).upper()
+            if key in seen or (hashes and key not in hashes):
+                continue
+            labels = {label.strip() for label in _rpc_text(r[9]).split(",") if label.strip()}
+            if not required <= labels or (transfer and "已整理" in labels):
+                continue
+            seen.add(key)
+            torrent: TorrentData = {
+                "hash": _rpc_text(r[0]),
+                "name": _rpc_text(r[1]),
+                "total_size": _rpc_number(r[2]),
+                "completed": _rpc_number(r[3]),
+                "dlspeed": _rpc_number(r[4]),
+                "upspeed": _rpc_number(r[5]),
+                "state": _rpc_number(r[6]),
+                "complete": _rpc_number(r[7]),
+                "save_path": _rpc_text(r[8]),
+                "tags": _rpc_text(r[9]),
+                "is_active": _rpc_number(r[10]),
+                "is_open": _rpc_number(r[11]),
+                "ratio": _rpc_integer(r[12]) / 1000.0 if r[12] else 0,
+                "progress": 0,
+                "content_path": _rpc_optional_text(r[13]),
+            }
+            if torrent["total_size"] > 0:
+                torrent["progress"] = (
+                    torrent["completed"] / torrent["total_size"] * 100
+                )
+            else:
+                torrent["progress"] = 0
+            # rTorrent 的 d.complete 只在整个种子的全部分块都完成时才为 1（libtorrent FileList::is_done）。
+            # 只选了部分文件的任务，选中部分下完后只有 d.is_partially_done 为 1（需要的分块已全部完成），
+            # d.complete 一直是 0：不合成的话，只下几集的任务永远进不了下载器整理。没有任何已下载数据时
+            # （例如全部文件都设为不下载）不算完成。
+            # 进度仍按全部数据计算，不改成 100：未选中的文件可能因与选中文件共用分块被写入部分数据，工作流
+            # "下载完成后整理整个目录"、移动整理后删除任务等按进度 100 判断"目录里的文件都已下完"的地方
+            # 不能把这类任务当成已下完。
+            if _complete(torrent["complete"], r[14], torrent["completed"]):
+                torrent["complete"] = 1
+
+            yield torrent
 
     def get_completed_torrents(
         self, ids: Optional[Union[str, list[str]]] = None, tags: Optional[Union[str, list[str]]] = None,
@@ -456,10 +504,12 @@ class Rtorrent:
         """
         if not self._proxy:
             return None
-        torrents, error = self.get_torrents(ids=ids, tags=tags)
-        if error:
+        try:
+            rows = self.iter_torrents(ids, tags, False, downloading=True)
+            return [row for row in rows if row["complete"] == 0]
+        except Exception as err:
+            logger.error(f"获取正在下载的种子列表出错：{err}")
             return None
-        return [t for t in torrents if t.get("complete") == 0]
 
     def add_torrent(
         self,
@@ -826,9 +876,16 @@ class Rtorrent:
         torrent_id = None
         for i in range(1, 10):
             time.sleep(3)
-            torrents, error = self.get_torrents(tags=tags)
-            if not error and torrents:
-                torrent_id = torrents[0]["hash"]
+            if not self._proxy:
+                continue
+            try:
+                summary = self._proxy.d.multicall2("", "main", "d.hash=", "d.custom1=")
+                torrent_id = next(self._select_hashes(summary, set(), set(tags), None), None)
+                del summary
+            except Exception as err:
+                logger.error(f"查询临时标签出错：{err}")
+                continue
+            if torrent_id:
                 for tag in tags:
                     self.remove_torrents_tag(ids=torrent_id, tag=[tag])
                 break

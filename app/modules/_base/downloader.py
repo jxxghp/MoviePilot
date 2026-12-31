@@ -689,6 +689,41 @@ class _DownloaderModuleBase(_ModuleBase, _DownloaderBase[DownloaderServiceT]):
             return None, None
 
     @staticmethod
+    def _transfer_tasks(server: Any, tags: str | None,
+                        project: Callable[[Any], list[DownloaderTorrent]]) -> list[DownloaderTorrent]:
+        """
+        逐条转换候选任务，只保留最终模型。当前实例必须完整读取后才能交给整理链。
+        跨页漂移或读取中断时丢弃局部结果，沿用原列表入口的重连和失败语义。
+        """
+        if callable(getattr(type(server), "iter_transfer", None)):
+            rows = iter(server.iter_transfer(tags))
+            result: list[DownloaderTorrent] = []
+            while True:
+                try:
+                    row = next(rows)
+                except StopIteration:
+                    return result
+                except Exception as exc:
+                    result.clear()
+                    logger.warning(f"分批读取下载任务中断，重新核对该实例：{exc}")
+                    break
+                result.extend(project(row))
+        tasks = server.get_completed_torrents(tags=tags, transfer=True) or []
+        return [item for task in tasks for item in project(task)]
+
+    @staticmethod
+    def _downloading_tasks(server: Any, name: str | None, tags: str | None) -> list[Any]:
+        """
+        只缩小下载中查询的范围，保留下载器原生状态、标签和归属复核。
+        """
+        from app.application.download.tasks import downloading_candidates
+
+        ids = downloading_candidates(name)
+        if ids is None:
+            return server.get_downloading_torrents(tags=tags) or []
+        return (server.get_downloading_torrents(ids=ids, tags=tags) or []) if ids else []
+
+    @staticmethod
     def _normalize_query_status(
             status: Optional[Union[TorrentStatus, TorrentQueryStatus, str]]
     ) -> TorrentQueryStatus:

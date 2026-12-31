@@ -2,6 +2,7 @@
 下载任务查询与控制应用服务。
 """
 
+from contextvars import ContextVar
 from typing import Any, Callable, List, Optional
 
 from app.application.directory import validate_download_save_path
@@ -9,6 +10,17 @@ from app.application.download.validation import validate_torrent_hash
 from app.application.history import DownloadHistorySnapshot
 from app.schemas.transfer import DownloaderTorrent, DownloadTaskMedia
 from app.schemas.types import TorrentStatus
+
+# 仅向内置下载器提供本次查询的候选提示，不参与授权，插件调用参数保持原样。
+_download_candidates: ContextVar[dict[str, list[str]] | None] = ContextVar("download_candidates", default=None)
+
+
+def downloading_candidates(name: str | None) -> list[str] | None:
+    """
+    返回当前实例可定向查询的任务。无提示时仍按原状态查询，空列表不得变成全量查询。
+    """
+    scope = _download_candidates.get()
+    return scope.get(name or "", []) if scope is not None else None
 
 
 class DownloadTaskService:
@@ -27,6 +39,7 @@ class DownloadTaskService:
         stop_torrents: Callable[..., bool],
         remove_torrents: Callable[..., bool],
         *,
+        owned_task_keys: Callable[[str, str | None], list[tuple[str, str]] | None] | None = None,
         get_owned_tasks: Callable[
             [str, list[tuple[str, str]]], dict[tuple[str, str], DownloadHistorySnapshot | None]
         ] | None = None,
@@ -40,6 +53,7 @@ class DownloadTaskService:
         self._stop_torrents = stop_torrents
         self._remove_torrents = remove_torrents
         self._get_owned_tasks = get_owned_tasks
+        self._owned_task_keys = owned_task_keys
 
     def downloading(self, name: Optional[str] = None, *, owner_identity: str | None = None) -> List[DownloaderTorrent]:
         """
@@ -51,14 +65,11 @@ class DownloadTaskService:
         :param owner_identity: 限制到已授权账号实际提交的任务，为空时返回全部任务
         :return: 当前下载中任务及其历史归属信息
         """
-        torrents = self._list_torrents(
-            downloader=name,
-            status=TorrentStatus.DOWNLOADING,
-        )
+        if owner_identity is not None:
+            return self._query_owned(name, owner_identity)
+        torrents = self._list_torrents(downloader=name, status=TorrentStatus.DOWNLOADING)
         if not torrents:
             return []
-        if owner_identity is not None:
-            return self._owned_downloading(torrents, owner_identity)
         history_map = self._get_history_by_hashes([torrent.hash for torrent in torrents if torrent.hash])
         for torrent in torrents:
             if not torrent.hash:
@@ -68,6 +79,27 @@ class DownloadTaskService:
                 continue
             self._populate_history(torrent, history)
         return torrents
+
+    def _query_owned(self, name: str | None, owner: str) -> list[DownloaderTorrent]:
+        """
+        先界定候选实例，释放数据库会话后查询下载器，最后按实时绑定重新授权。
+        """
+        if not owner or not self._get_owned_tasks:
+            return []
+        keys = self._owned_task_keys(owner, name) if self._owned_task_keys else None
+        scope: dict[str, list[str]] | None = None
+        if keys is not None:
+            if not keys:
+                return []
+            scope = {}
+            for instance, value in keys:
+                scope.setdefault(instance, []).append(value)
+        token = _download_candidates.set(scope)
+        try:
+            torrents = self._list_torrents(downloader=name, status=TorrentStatus.DOWNLOADING)
+        finally:
+            _download_candidates.reset(token)
+        return self._owned_downloading(torrents, owner) if torrents else []
 
     def _owned_downloading(
         self, torrents: list[DownloaderTorrent], owner_identity: str,
