@@ -5,9 +5,11 @@ System API 外部能力的唯一启动组合根。
 from __future__ import annotations
 
 import asyncio
+import gzip
 import os
 import re
 import time
+import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from functools import partial
 from pathlib import Path
@@ -197,12 +199,24 @@ class _FileLogAdapter(SystemLogPort):
             with path.open("rb") as stream:
                 if not os.path.samestat(identity, os.fstat(stream.fileno())):
                     return
+                if re.fullmatch(r".+[.]log[.][1-9][0-9]*[.]gz", path.name):
+                    # 仅处理归档器实际支持的尺寸，避免不受限地展开外部归档。
+                    if os.fstat(stream.fileno()).st_size != identity.st_size or identity.st_size > 64 * 1024 * 1024:
+                        return
+                    with gzip.GzipFile(fileobj=stream, mode="rb") as archive:
+                        remaining = 64 * 1024 * 1024
+                        while remaining and (chunk := archive.read(min(65536, remaining))):
+                            remaining -= len(chunk)
+                            yield chunk
+                    return
                 remaining = identity.st_size
                 while remaining and (chunk := stream.read(min(65536, remaining))):
                     remaining -= len(chunk)
                     yield chunk
         except FileNotFoundError:
             return
+        except (gzip.BadGzipFile, EOFError, zlib.error):
+            yield "\n[日志归档损坏，部分内容无法读取]\n".encode()
 
     def _collect_sync(self, name: str) -> list[LogFileData]:
         """
@@ -218,22 +232,26 @@ class _FileLogAdapter(SystemLogPort):
         if not directory.is_dir() or (subscription and directory.is_symlink()):
             raise LogNotFoundError(name)
         current = directory / prefix
-        backups = [
-            item
-            for item in directory.iterdir()
-            if item.is_file() and item.name.startswith(f"{prefix}.")
-        ]
-        backups.sort(key=lambda item: item.stat().st_mtime, reverse=True)
-        paths = ([current] if current.is_file() else []) + backups
-        entries: list[LogFileData] = []
-        for path in paths[:_LOG_DOWNLOAD_LIMIT]:
-            if (subscription and path.is_symlink()) or not SecurityUtils.is_safe_path(base_path=root, user_path=path):
-                raise LogNotFoundError(name)
+        # 轮转或压缩期间文件可能被替换，同一编号优先保留明文并只导出一份。
+        backups: dict[str, tuple[Path, os.stat_result]] = {}
+        for item in directory.iterdir():
+            if item != current and not item.name.startswith(f"{prefix}."):
+                continue
             try:
-                identity = path.stat()
+                if not item.is_file():
+                    continue
+                info = item.stat()
             except FileNotFoundError:
                 continue
-            entries.append(LogFileData(name=path.name, chunks=partial(self._read_log, path, identity)))
+            filename = re.sub(r"([.]log[.][1-9][0-9]*)[.]gz$", r"\1", item.name)
+            if filename == item.name or filename not in backups:
+                backups[filename] = (item, info)
+        paths = sorted(backups.items(), key=lambda row: (row[0] == prefix, row[1][1].st_mtime_ns), reverse=True)
+        entries: list[LogFileData] = []
+        for filename, (path, identity) in paths[:_LOG_DOWNLOAD_LIMIT]:
+            if (subscription and path.is_symlink()) or not SecurityUtils.is_safe_path(base_path=root, user_path=path):
+                raise LogNotFoundError(name)
+            entries.append(LogFileData(name=filename, chunks=partial(self._read_log, path, identity)))
         if not entries:
             raise LogNotFoundError(name)
         return entries
