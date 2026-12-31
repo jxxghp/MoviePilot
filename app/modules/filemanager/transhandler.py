@@ -3029,7 +3029,8 @@ class TransHandler:
             r"|(jap|ja|jpn)[-_&]?eng|eng[-_&]?(jap|ja|jpn))[.\])\s])"
             r"|日本語|日語"
         )
-        _eng_sub_re = r"[.\[(\s]eng[.\])\s]"
+        # en 是常见单词，仅识别扩展名前以点分隔的末尾标记，避免误判片名中的 en。
+        _eng_sub_re = r"[.\[(\s]eng[.\])\s]|\.(?:en|english)\.[^.]+$"
 
         file_ext = f".{sub_item.extension}"
         new_file_type = ""
