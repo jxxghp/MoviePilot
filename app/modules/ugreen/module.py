@@ -2,7 +2,7 @@
 绿联模块，将双协议媒体库查询、刷新和播放信息接入统一接口。
 """
 
-from typing import Any, Generator, Iterable, List, Optional, Tuple, Union
+from typing import Any, Dict, Generator, Iterable, List, Optional, Tuple, Union
 
 from app.modules._base.mediaserver import _MediaServerModuleBase
 from app.modules.ugreen.ugreen import Ugreen
@@ -11,6 +11,7 @@ from app.schemas.dashboard import Statistic as _SchemaStatistic
 from app.schemas.mediaserver import MediaServerItem as _SchemaMediaServerItem
 from app.schemas.mediaserver import MediaServerLibrary as _SchemaMediaServerLibrary
 from app.schemas.mediaserver import MediaServerPlayItem as _SchemaMediaServerPlayItem
+from app.schemas.mediaserver import MediaServerQueryOptions
 from app.schemas.mediaserver import MediaServerSeasonInfo as _SchemaMediaServerSeasonInfo
 from app.schemas.mediaserver import WebhookEventInfo as _SchemaWebhookEventInfo
 from app.schemas.types import MediaServerType, ModuleType
@@ -268,6 +269,24 @@ class UgreenModule(_MediaServerModuleBase[Ugreen]):
             _SchemaMediaServerSeasonInfo(season=season, episodes=episodes)
             for season, episodes in seasoninfo.items()
         ]
+
+    def mediaserver_season_episode_ids(
+        self, server: str, item_id: Union[str, int], season: int, *, query: Optional[MediaServerQueryOptions] = None
+    ) -> Optional[Dict[int, str]]:
+        """
+        获取指定季的集号到条目 ID 映射。
+
+        :param server: 绿联媒体服务器配置名称
+        :param item_id: 剧集在绿联媒体库中的条目 ID
+        :param season: 季号
+        :param query: 可选查询内容投影，省略时保留原有请求和返回内容
+        :return: 集号到条目 ID 映射；实例不可用或无可用分集时返回 None
+        """
+        _ = query
+        server_obj: Optional[Ugreen] = self.get_instance(server)
+        if not server_obj:
+            return None
+        return server_obj.get_season_episode_ids(str(item_id), season)
 
     def mediaserver_playing(
         self, server: str, count: Optional[int] = 20, **kwargs: object

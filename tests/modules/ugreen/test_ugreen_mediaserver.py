@@ -936,6 +936,47 @@ def test_media_service_browse_config_enables_local_sort():
     assert cfg.local_sort is True
 
 
+def test_media_service_season_episode_ids_and_season_browse():
+    """
+    媒体库服务按季读取分集：绿联不支持季 ParentId 查询，改为 Shows/Episodes 读取并本地分页。
+    """
+    ugreen, _ = _build_media_service()
+    episodes = [
+        schemas.MediaServerBrowseItem(
+            item_id="series-id-episode-1",
+            server_type="ugreen",
+            item_type="Episode",
+            media_type="电视剧",
+            title="第一集",
+            season_number=1,
+            episode_number=1,
+        ),
+        schemas.MediaServerBrowseItem(
+            item_id="series-id-episode-2",
+            server_type="ugreen",
+            item_type="Episode",
+            media_type="电视剧",
+            title="第二集",
+            season_number=1,
+            episode_number=2,
+        ),
+    ]
+
+    with patch("app.modules.ugreen.ugreen.emby_season_episodes", return_value=episodes) as season_episodes:
+        assert ugreen.get_season_episode_ids("series-id", 1) == {
+            1: "series-id-episode-1",
+            2: "series-id-episode-2",
+        }
+        page = ugreen.browse_items(parent_id="series-id-season-1", start_index=0, limit=1)
+
+    assert season_episodes.call_args.kwargs["season_id"] == "series-id-season-1"
+    assert page is not None
+    assert page.total_count == 2
+    assert page.has_more is True
+    assert page.next_start_index == 1
+    assert [item.item_id for item in page.items] == ["series-id-episode-1"]
+
+
 def test_media_service_latest_sorts_by_date_created_locally():
     """
     绿联忽略 SortBy/SortOrder，最新入库需多取候选集后按 DateCreated 本地倒序。
