@@ -1384,15 +1384,45 @@ class SystemUtils:
         return False
 
     @staticmethod
+    def _nearest_existing_path(path: Path) -> Optional[Path]:
+        """
+        向上查找路径自身或最近的已存在父路径。
+
+        用于目标路径尚未创建时按其所在目录判断磁盘设备。
+
+        :param path: 待解析的文件或目录路径
+        :return: 路径自身或其最近的已存在父路径；直到根路径仍不存在时为 None
+        """
+        candidate = path
+        while not candidate.exists():
+            parent = candidate.parent
+            if parent == candidate:
+                return None
+            candidate = parent
+        return candidate
+
+    @staticmethod
     def is_same_disk(src: Path, dest: Path) -> bool:
         """
-        判断两个路径是否在同一磁盘
+        判断两个路径是否在同一磁盘。
+
+        路径尚不存在时按最近的已存在父路径比较，便于原子写入在临时目标
+        创建前判断能否尝试引用链接。
+
+        :param src: 源路径
+        :param dest: 目标路径
+        :return: 位于同一磁盘时为 True；无法解析到已存在路径时为 False
         """
-        if not src.exists() or not dest.exists():
-            return False
         if os.name == "nt":
             return src.drive == dest.drive
-        return os.stat(src).st_dev == os.stat(dest).st_dev
+        src_path = SystemUtils._nearest_existing_path(src)
+        dest_path = SystemUtils._nearest_existing_path(dest)
+        if src_path is None or dest_path is None:
+            return False
+        try:
+            return os.stat(src_path).st_dev == os.stat(dest_path).st_dev
+        except OSError:
+            return False
 
     @staticmethod
     def get_config_path(config_dir: Optional[str] = None) -> Path:

@@ -495,8 +495,19 @@ class LocalStorage(StorageBase):
         )
         # 同一文件系统优先尝试写时复制克隆，成功即完成原子替换
         if should_try and self._try_reflink_copy(src, partial):
-            os.replace(partial, dest)
-            return True
+            try:
+                os.replace(partial, dest)
+                return True
+            except Exception as err:
+                logger.error(f"【本地】复制文件失败：{err}")
+                return False
+            finally:
+                # 替换失败时清掉克隆出的临时文件；成功时 replace 已将其移走
+                try:
+                    if partial.exists():
+                        partial.unlink()
+                except OSError:
+                    pass
         # 进度只在需要展示时才回调 UI，但代理内部始终按固定间隔上报——那是判定
         # 「传输是否还在推进」的心跳，不能因为不展示进度就关掉
         progress_callback = (

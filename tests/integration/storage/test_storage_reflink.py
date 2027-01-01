@@ -291,6 +291,59 @@ def test_local_storage_copy_prioritizes_reflink_on_same_disk(
     assert (target_dir / "dest.bin").read_bytes() == b"reflink copy content"
 
 
+def test_local_storage_copy_reflink_when_target_does_not_exist(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """
+    测试目标临时文件尚不存在时，同盘复制仍优先通过引用链接写入中间文件。
+
+    :param monkeypatch: pytest 猴子补丁夹具
+    :param tmp_path: pytest 临时测试目录
+    """
+    storage = _make_local_storage()
+    source = tmp_path / "src.bin"
+    source.write_bytes(b"reflink missing destination content")
+    target_dir = tmp_path / "dest"
+    target_dir.mkdir()
+
+    reflink_called: list[tuple[Path, Path]] = []
+
+    def _mock_reflink(src: Path, dest: Path) -> Tuple[int, str]:
+        assert not dest.exists()
+        reflink_called.append((src, dest))
+        dest.write_bytes(src.read_bytes())
+        return 0, ""
+
+    monkeypatch.setattr(SystemUtils, "reflink", _mock_reflink)
+
+    fileitem = FileItem(storage="local", path=source.as_posix(), name="src.bin")
+    success = storage.copy(fileitem, target_dir, "dest.bin", try_reflink=True)
+
+    assert success is True
+    assert len(reflink_called) == 1
+    called_src, called_dest = reflink_called[0]
+    assert called_src == source
+    assert called_dest.parent == target_dir
+    assert called_dest != target_dir / "dest.bin"
+    assert (target_dir / "dest.bin").read_bytes() == b"reflink missing destination content"
+    assert not list(target_dir.glob(f"*{LocalStorage.PARTIAL_SUFFIX}"))
+
+
+def test_system_utils_is_same_disk_handles_missing_destination(tmp_path: Path) -> None:
+    """
+    测试目标路径尚不存在时，按最近已存在的父目录判断是否同盘。
+
+    :param tmp_path: pytest 临时测试目录
+    """
+    source = tmp_path / "src.bin"
+    source.write_bytes(b"same disk probe")
+    missing_file = tmp_path / "dest.bin"
+    nested_missing = tmp_path / "new" / "nested" / "dest.bin"
+
+    assert SystemUtils.is_same_disk(source, missing_file) is True
+    assert SystemUtils.is_same_disk(source, nested_missing) is True
+
+
 def test_local_storage_copy_falls_back_when_reflink_fails(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
