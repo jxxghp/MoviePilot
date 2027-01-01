@@ -666,10 +666,13 @@ class SystemUtils:
         :return: (状态码, 错误信息)，0 表示成功
         """
         try:
-            if try_reflink and SystemUtils.is_same_disk(src, dest):
-                code, _ = SystemUtils.reflink(src, dest)
-                if code == 0:
-                    return 0, ""
+            if try_reflink:
+                # 新文件从父目录判断所在卷，已有路径（含符号链接）仍按原路径判断。
+                disk_target = dest if dest.exists(follow_symlinks=False) else dest.parent
+                if SystemUtils.is_same_disk(src, disk_target):
+                    code, _ = SystemUtils.reflink(src, dest)
+                    if code == 0:
+                        return 0, ""
             shutil.copy2(src, dest)
             return 0, ""
         except Exception as err:
@@ -727,7 +730,8 @@ class SystemUtils:
         :param dest: 目标文件路径
         :return: (状态码, 错误信息)，0 表示成功
         """
-        tmp_path = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.mp")
+        # 目标可能已是接近文件名长度上限的 .mp-partial，内层暂存只保留独立随机标识。
+        tmp_path = dest.with_name(f".{uuid.uuid4().hex}.mp")
         try:
             # 调用私有辅助方法执行底层克隆
             code, msg = SystemUtils._reflink_copy(src, tmp_path)

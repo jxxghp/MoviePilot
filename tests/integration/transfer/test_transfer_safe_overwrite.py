@@ -586,6 +586,8 @@ def test_failed_overwrite_keeps_complete_old_target(tmp_path, monkeypatch, durab
         """
         raise OSError(errno.ENOSPC, "No space left on device")
 
+    # 同盘可能先克隆成功，模拟磁盘写满时两种写入方式都应失败。
+    monkeypatch.setattr("app.modules.filemanager.storages.local.SystemUtils.reflink", disk_full)
     monkeypatch.setattr("app.modules.filemanager.storages.local.fsproxy.copy", disk_full)
     runner = _ImmediateStepRunner() if durable else None
     checkpoint = _checkpoint(source, target)

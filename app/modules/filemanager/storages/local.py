@@ -429,12 +429,13 @@ class LocalStorage(StorageBase):
         若源与目标位于同一磁盘且支持写时复制，优先尝试通过引用链接克隆。
 
         :param src: 源文件路径
-        :param dest: 目标文件路径
+        :param dest: 与最终目标同目录、尚未创建的临时文件路径
         :return: 成功完成克隆并同步时间戳与权限策略返回 True，否则返回 False
         """
-        if not SystemUtils.is_same_disk(src, dest):
-            return False
         try:
+            # 临时文件创建前，只有其父目录能提供目标文件系统的设备号。
+            if not SystemUtils.is_same_disk(src, dest.parent):
+                return False
             code, _ = SystemUtils.reflink(src, dest)
             if code != 0:
                 logger.debug(f"【本地】尝试写时复制克隆返回非零状态码，回退常规复制：code={code}")
@@ -493,17 +494,14 @@ class LocalStorage(StorageBase):
             if try_reflink is None
             else try_reflink
         )
-        # 同一文件系统优先尝试写时复制克隆，成功即完成原子替换
-        if should_try and self._try_reflink_copy(src, partial):
-            os.replace(partial, dest)
-            return True
-        # 进度只在需要展示时才回调 UI，但代理内部始终按固定间隔上报——那是判定
-        # 「传输是否还在推进」的心跳，不能因为不展示进度就关掉
-        progress_callback = (
-            transfer_process(src.as_posix())
-            if self.__should_show_progress(src, dest) else None
-        )
+        progress_callback = None
         try:
+            if should_try and self._try_reflink_copy(src, partial):
+                os.replace(partial, dest)
+                return True
+            # 仅在需要展示进度时回调 UI，代理内部仍按固定间隔上报传输心跳。
+            if self.__should_show_progress(src, dest):
+                progress_callback = transfer_process(src.as_posix())
             try:
                 copied = fsproxy.copy(
                     src, partial,

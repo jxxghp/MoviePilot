@@ -2,9 +2,11 @@
 引用链接（reflink）存储能力、支持校验与目录配置同盘检查的单元测试。
 """
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional, Tuple
+from unittest.mock import Mock
 
 import pytest
 
@@ -254,41 +256,57 @@ def test_filemanager_check_reflink_unsupported_storage(monkeypatch: pytest.Monke
     assert "测试远端目录 的存储不支持 reflink 整理方式" in message
 
 
+@pytest.mark.parametrize("replace_fails", [False, True])
 def test_local_storage_copy_prioritizes_reflink_on_same_disk(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, replace_fails: bool,
 ) -> None:
     """
-    测试本地复制在同文件系统且配置开启时，默认优先尝试引用链接。
+    同盘复制应克隆到尚不存在的临时文件，替换失败时保留旧目标并清理临时文件。
 
     :param monkeypatch: pytest 猴子补丁夹具
     :param tmp_path: pytest 临时测试目录
+    :param replace_fails: 是否模拟克隆成功后无法替换旧目标
     """
     storage = _make_local_storage()
     source = tmp_path / "src.bin"
     source.write_bytes(b"reflink copy content")
     target_dir = tmp_path / "dest"
     target_dir.mkdir()
+    target = target_dir / "dest.bin"
+    if replace_fails:
+        target.write_bytes(b"old content")
+        monkeypatch.setattr(os, "replace", Mock(side_effect=OSError("无法替换目标")))
 
     reflink_called = []
 
     def _mock_reflink(src: Path, dest: Path) -> Tuple[int, str]:
+        """
+        只模拟文件系统的克隆能力，保留真实的同盘判断和临时文件写入。
+        """
         reflink_called.append((src, dest))
-        dest.write_bytes(src.read_bytes())
+        with dest.open("xb") as output:
+            output.write(src.read_bytes())
         return 0, ""
 
+    ordinary_copy = Mock(return_value=False)
+    monkeypatch.setattr("app.modules.filemanager.storages.local.fsproxy.copy", ordinary_copy)
     monkeypatch.setattr(SystemUtils, "reflink", _mock_reflink)
-    monkeypatch.setattr(SystemUtils, "is_same_disk", lambda _s, _d: True)
     monkeypatch.setattr(
         "app.modules.filemanager.storages.local.get_runtime_setting",
         lambda key, default=True: True if key == "TRANSFER_COPY_TRY_REFLINK" else default,
     )
 
     fileitem = FileItem(storage="local", path=source.as_posix(), name="src.bin")
-    success = storage.copy(fileitem, target_dir, "dest.bin")
+    success = storage.copy(fileitem, target_dir, target.name)
 
-    assert success is True
     assert len(reflink_called) == 1
-    assert (target_dir / "dest.bin").read_bytes() == b"reflink copy content"
+    cloned_source, partial = reflink_called[0]
+    assert cloned_source == source
+    assert partial.parent == target_dir and partial.name.endswith(LocalStorage.PARTIAL_SUFFIX)
+    ordinary_copy.assert_not_called()
+    assert success is not replace_fails
+    assert target.read_bytes() == (b"old content" if replace_fails else source.read_bytes())
+    assert list(target_dir.iterdir()) == [target]
 
 
 def test_local_storage_copy_falls_back_when_reflink_fails(
@@ -309,11 +327,13 @@ def test_local_storage_copy_falls_back_when_reflink_fails(
     reflink_called = []
 
     def _failing_reflink(src: Path, dest: Path) -> Tuple[int, str]:
+        """
+        回放同一文件系统不支持写时复制的返回值。
+        """
         reflink_called.append((src, dest))
         return -1, "Operation not supported"
 
     monkeypatch.setattr(SystemUtils, "reflink", _failing_reflink)
-    monkeypatch.setattr(SystemUtils, "is_same_disk", lambda _s, _d: True)
 
     fileitem = FileItem(storage="local", path=source.as_posix(), name="src.bin")
     success = storage.copy(fileitem, target_dir, "dest.bin")
@@ -462,6 +482,9 @@ def test_system_utils_copy_keyword_only_and_fallback(
     reflink_calls = []
 
     def _mock_reflink(src: Path, dest: Path) -> Tuple[int, str]:
+        """
+        第一个新目标支持克隆，第二个新目标要求回退到常规复制。
+        """
         reflink_calls.append((src, dest))
         if dest == dest1:
             dest.write_bytes(src.read_bytes())
@@ -469,7 +492,6 @@ def test_system_utils_copy_keyword_only_and_fallback(
         return -1, "CoW not supported"
 
     monkeypatch.setattr(SystemUtils, "reflink", _mock_reflink)
-    monkeypatch.setattr(SystemUtils, "is_same_disk", lambda _s, _d: True)
 
     code_skip, msg_skip = SystemUtils.copy(source, dest3, try_reflink=False)
     assert code_skip == 0

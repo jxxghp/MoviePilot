@@ -68,12 +68,17 @@ def test_reflink_success_on_current_platform(tmp_path: Path):
     assert dest.read_bytes() == b"Modified cloned content"
 
 
-def test_reflink_preserves_unowned_legacy_temp_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("name", ["target.txt", "a" * 220 + ".mp-partial"], ids=["file", "long-partial"])
+def test_reflink_preserves_unowned_legacy_temp_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str,
+) -> None:
     """
-    私有暂存不清理固定旧名称，避免删除其它任务仍在写入的文件。
+    克隆长临时文件名时也应使用独立的短暂存名，并保留其它任务的旧暂存文件。
+
+    :param name: 普通目标名或本地原子复制传入的长临时文件名
     """
     src = tmp_path / "source.txt"
-    dest = tmp_path / "target.txt"
+    dest = tmp_path / name
     temp_file = dest.with_suffix(dest.suffix + ".mp")
 
     src.write_text("source content", encoding="utf-8")
@@ -93,7 +98,7 @@ def test_reflink_preserves_unowned_legacy_temp_file(tmp_path: Path, monkeypatch:
     assert msg == ""
     assert dest.read_text(encoding="utf-8") == "source content"
     assert temp_file.read_text(encoding="utf-8") == "old stale temp content"
-    assert not list(tmp_path.glob(".target.txt.*.mp"))
+    assert set(tmp_path.iterdir()) == {src, dest, temp_file}
 
 
 def test_reflink_copy_failure_cleans_temp_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -134,7 +139,7 @@ def test_reflink_source_file_not_found(tmp_path: Path):
     code, msg = SystemUtils.reflink(src, dest)
     assert code != 0
     assert msg != ""
-    assert not list(tmp_path.glob(".target.txt.*.mp"))
+    assert not list(tmp_path.glob(".*.mp"))
     assert not dest.exists()
 
 
