@@ -818,7 +818,13 @@ class SystemSettingsService:
                 await self._publish_config_changed(spec.key, event_value)
             elif self._recover_unhealthy_modules is not None:
                 await self._recover_unhealthy_modules(spec.key)
-            saved_value = event_value if mutation_key == SystemConfigKey.NotificationTemplates else self._load(spec)
+            # 刮削设置也允许多个编辑器并发保存，回执必须对应本次提交的值和修订号。
+            committed_keys = {
+                SystemConfigKey.NotificationTemplates,
+                SystemConfigKey.ScrapingArtwork,
+                SystemConfigKey.ScrapingSwitchs,
+            }
+            saved_value = event_value if mutation_key in committed_keys else self._load(spec)
             previous_revision = build_setting_revision(previous_value)
             saved_revision = build_setting_revision(saved_value)
             redact_values = should_redact_setting(spec, previous_value) or should_redact_setting(spec, saved_value)

@@ -1005,8 +1005,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 12146,
-  "edge_sha256": "f1e5d1eca014c2669b3ba41fdb6e7cfcabd340576c77b6492c463374532569ee",
+  "edge_count": 12150,
+  "edge_sha256": "2d3f7b58c443305fad304683690cfcdb189030eabd22e9399383e677cbd75a97",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -6321,6 +6321,7 @@
     "app.chain.scraping -> app.schemas.file",
     "app.chain.scraping -> app.schemas.media",
     "app.chain.scraping -> app.schemas.mediaserver",
+    "app.chain.scraping -> app.schemas.system",
     "app.chain.scraping -> app.schemas.types",
     "app.chain.search.cache -> app.application",
     "app.chain.search.cache -> app.application.search",
@@ -9002,6 +9003,7 @@
     "app.modules.fanart -> app.adapters.network",
     "app.modules.fanart -> app.adapters.network.http",
     "app.modules.fanart -> app.domain",
+    "app.modules.fanart -> app.domain.artwork",
     "app.modules.fanart -> app.domain.context",
     "app.modules.fanart -> app.modules",
     "app.modules.fanart -> app.runtime",
@@ -10404,6 +10406,7 @@
     "app.modules.themoviedb -> app.adapters.network",
     "app.modules.themoviedb -> app.adapters.network.http",
     "app.modules.themoviedb -> app.domain",
+    "app.modules.themoviedb -> app.domain.artwork",
     "app.modules.themoviedb -> app.domain.classification",
     "app.modules.themoviedb -> app.domain.classification.evaluator",
     "app.modules.themoviedb -> app.domain.classification.facts",
@@ -10458,6 +10461,7 @@
     "app.modules.themoviedb.category -> app.sdk",
     "app.modules.themoviedb.category -> app.sdk.classification",
     "app.modules.themoviedb.scraper -> app.domain",
+    "app.modules.themoviedb.scraper -> app.domain.artwork",
     "app.modules.themoviedb.scraper -> app.domain.context",
     "app.modules.themoviedb.scraper -> app.domain.meta",
     "app.modules.themoviedb.scraper -> app.domain.meta.metabase",

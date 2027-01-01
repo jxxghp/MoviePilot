@@ -539,6 +539,8 @@ class SystemConfigKey(Enum):
     NotificationClearBefore = "NotificationClearBefore"
     # 刮削开关设置
     ScrapingSwitchs = "ScrapingSwitchs"
+    # 影视刮削图片来源、文件命名、季图片保存位置与筛选偏好
+    ScrapingArtwork = "ScrapingArtwork"
     # 插件安装统计
     PluginInstallReport = "PluginInstallReport"
     # 绿联影视登录会话缓存

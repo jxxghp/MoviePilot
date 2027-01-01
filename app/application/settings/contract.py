@@ -31,6 +31,7 @@ from app.schemas.system import (
     MediaServerConf,
     NotificationConf,
     NotificationSwitchConf,
+    ScrapingArtwork,
     StorageConf,
     TransferDirectoryConf,
 )
@@ -524,6 +525,17 @@ SYSTEMCONFIG_CONTRACTS: dict[SystemConfigKey, _SystemConfigContract] = {
         "scraping",
         Optional[dict[str, ScrapingPolicyValue]],
         operations=_OBJECT_OPERATIONS,
+    ),
+    SystemConfigKey.ScrapingArtwork: _contract(
+        "scraping",
+        ScrapingArtwork,
+        operations=_OBJECT_OPERATIONS,
+        examples=({
+            "sources": {"movie_poster": "themoviedb"},
+            "names": {"movie_poster": ["poster", "video-poster"], "season_thumb": ["thumb", "landscape"]},
+            "season_locations": {"season_thumb": ["season", "root"], "season_banner": ["root"]},
+            "preferences": {"poster_resolution": "high", "textless_backdrop": True},
+        },),
     ),
     SystemConfigKey.PluginInstallReport: _internal_contract(
         "telemetry", Optional[dict[str, JsonData]]

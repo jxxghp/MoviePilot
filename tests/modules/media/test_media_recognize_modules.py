@@ -214,6 +214,95 @@ def test_tmdb_scraper_metadata_img_fetches_missing_main_images() -> None:
     assert "backdrop.jpg" in images
 
 
+def test_preferred_tmdb_images_reject_unrelated_detail_and_display_logo(monkeypatch) -> None:
+    """
+    同号电影详情不能作为剧集候选，优先项缺图时不复用其它来源的展示图。
+    """
+    from app.runtime.config import settings
+
+    monkeypatch.setattr(settings, "TMDB_SCRAP_ORIGINAL_IMAGE", False)
+    module = object.__new__(TheMovieDbModule)
+    module.scraper = TmdbScraper()
+    client = Mock()
+    module.scraper._meta_tmdb = client
+    client.get_info.return_value = {"poster_path": "/tv.jpg"}
+    client.get_tv_images.return_value = {"logos": []}
+    media = MediaInfo(type=MediaType.TV, tmdb_id=42, scrape_source="themoviedb")
+    media.tmdb_info = {"id": 42, "media_type": "movie", "poster_path": "/other.jpg"}
+    media.logo_path = "https://artwork.invalid/display.png"
+    media.backdrop_path = "https://artwork.invalid/wide.jpg"
+    images = module.metadata_img(media, preferred_artwork=("poster", "logo"))
+    assert images["poster.jpg"].endswith("/tv.jpg")
+    assert images["backdrop.jpg"] == media.backdrop_path
+    assert "logo.png" not in images
+    client.get_info.assert_called_once_with(MediaType.TV, 42)
+    client.get_tv_images.assert_called_once_with(42, original_language=media.original_language)
+
+
+def test_tmdb_preferences_reuse_missing_image_response_and_preserve_defaults(monkeypatch) -> None:
+    """
+    补图响应可用于筛选，错误媒体详情和缺少尺寸的候选不覆盖已有默认图。
+    """
+    from app.runtime.config import settings
+
+    monkeypatch.setattr(settings, "TMDB_SCRAP_ORIGINAL_IMAGE", False)
+    module = object.__new__(TheMovieDbModule)
+    module.scraper = TmdbScraper()
+    client = Mock()
+    module.scraper._meta_tmdb = client
+    client.get_tv_images.return_value = {
+        "posters": [{"file_path": "/unknown.jpg"}],
+        "backdrops": [
+            {"file_path": "/rated.jpg", "width": 1920, "height": 1080, "vote_average": 10},
+            {"file_path": "/clean.png", "width": 1920, "height": 1080, "iso_639_1": None},
+            {"file_path": "/large.jpg", "width": 3840, "height": 2160, "iso_639_1": None, "vote_average": 9},
+        ],
+    }
+    media = MediaInfo(type=MediaType.TV, tmdb_id=42, scrape_source="themoviedb")
+    media.poster_path = "https://artwork.invalid/poster.jpg"
+    media.tmdb_info = {"id": 42, "media_type": "movie", "images": {
+        "posters": [{"file_path": "/wrong.jpg", "width": 2000, "height": 3000}],
+    }}
+    preferences = {"poster_resolution": "high", "backdrop_resolution": "1080p", "textless_backdrop": True}
+    images = module.metadata_img(media, artwork_preferences=preferences)
+    assert images["poster.jpg"] == media.poster_path
+    assert images["backdrop.png"].endswith("/clean.png")
+    assert media.backdrop_path.endswith("/rated.jpg")
+    assert len(client.mock_calls) == 1
+    client.get_tv_images.assert_called_once_with(42, original_language=media.original_language)
+
+
+def test_tmdb_preferences_keep_original_language_and_reuse_original_detail(monkeypatch) -> None:
+    """
+    原语言请求已带候选时按原语言筛选，缺少首选分辨率的背景图使用原语言默认地址。
+    """
+    from app.runtime.config import settings
+
+    monkeypatch.setattr(settings, "TMDB_SCRAP_ORIGINAL_IMAGE", True)
+    module = object.__new__(TheMovieDbModule)
+    module.scraper = TmdbScraper()
+    module.scraper._meta_tmdb = Mock()
+    client = Mock()
+    monkeypatch.setattr(module.scraper, "original_tmdb", lambda _media: client)
+    client.get_info.return_value = {
+        "poster_path": "/default.jpg", "backdrop_path": "/wide.jpg", "images": {
+            "posters": [
+                {"file_path": "/ja.png", "width": 1000, "height": 1500, "iso_639_1": "ja"},
+                {"file_path": "/zh.jpg", "width": 2000, "height": 3000, "iso_639_1": "zh"},
+            ],
+            "backdrops": [{"file_path": "/small.jpg", "width": 1920, "height": 1080}],
+        },
+    }
+    media = MediaInfo(type=MediaType.MOVIE, tmdb_id=42, original_language="ja", scrape_source="themoviedb")
+    media.poster_path = "https://artwork.invalid/display.jpg"
+    media.backdrop_path = "https://artwork.invalid/wide.jpg"
+    images = module.metadata_img(media, artwork_preferences={"poster_resolution": "high", "backdrop_resolution": "4k"})
+    assert images["poster.png"].endswith("/ja.png")
+    assert images["backdrop.jpg"].endswith("/wide.jpg")
+    assert not module.scraper._meta_tmdb.mock_calls
+    client.get_info.assert_called_once_with(MediaType.MOVIE, 42)
+
+
 def test_douban_prepare_search_names_deduplicates_simplified_name() -> None:
     """
     豆瓣候选名称应保留顺序，并去掉繁简转换后的重复项。
