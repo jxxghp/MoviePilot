@@ -21,7 +21,7 @@ from app.application.mediaserver import (
 )
 from app.application.playback import sanitize_client_header_value
 from app.modules._base.mediaserver import emby_bound_user_id, emby_latest_watch_state, iter_emby_items
-from app.runtime.client_ip import get_client_ip
+from app.runtime.clientip import get_client_ip
 from app.runtime.log import logger
 from app.schemas.mediaserver import (
     MediaServerBrowseIndexQuery,

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from app.runtime.client_ip import client_ip_scope, normalize_client_ip
+from app.runtime.clientip import client_ip_scope, normalize_client_ip
 
 
 class ClientIpMiddleware:

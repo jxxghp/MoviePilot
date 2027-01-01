@@ -10,9 +10,9 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from app.adapters.web.client_ip import ClientIpMiddleware
+from app.adapters.web.clientip import ClientIpMiddleware
 from app.modules._base.embybrowse import emby_build_auth_headers
-from app.runtime.client_ip import client_ip_scope, get_client_ip, normalize_client_ip
+from app.runtime.clientip import client_ip_scope, get_client_ip, normalize_client_ip
 
 
 def _client_ip_app() -> Starlette:
