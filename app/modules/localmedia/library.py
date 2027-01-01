@@ -2117,15 +2117,28 @@ class LocalLibrary:
         if item.media_sources:
             item.duration_ms = item.media_sources[0].duration_ms or item.duration_ms
             item.chapters = item.media_sources[0].chapters
-            for original in list(item.media_sources):
-                owner = self.source_folder(original.id)
-                if item.item_type != "Audio" and owner.convert:
-                    for profile in self._profiles(item_id, original):
-                        if profile.id.endswith("_auto"):
-                            original.compatible_source_id = profile.id
-                        profile.name = f"{profile.name} · {original.name}"
-                        item.media_sources.append(profile)
+            self._attach_profiles(item_id, item)
         return item
+
+    def _attach_profiles(self, item_id: str, item: media.MediaServerItemDetail) -> None:
+        """
+        为允许按需转换的视频原画追加 fMP4 直通、自适应及烧录档位，并回写原画关联标识。
+
+        :param item_id: 当前条目标识
+        :param item: 待补齐兼容版本的条目详情
+        """
+        if item.item_type == "Audio":
+            return
+        for original in list(item.media_sources):
+            if not self.source_folder(original.id).convert:
+                continue
+            for profile in self._profiles(item_id, original):
+                if profile.id.endswith("_fmp4"):
+                    original.direct_stream_source_id = profile.id
+                elif profile.id.endswith("_auto"):
+                    original.compatible_source_id = profile.id
+                profile.name = f"{profile.name} · {original.name}"
+                item.media_sources.append(profile)
 
     def _profiles(self, item_id: str, original: media.MediaServerMediaSource) -> list[media.MediaServerMediaSource]:
         """

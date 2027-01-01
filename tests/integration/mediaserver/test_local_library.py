@@ -1122,3 +1122,80 @@ def test_library_revocation_blocks_existing_media_credentials(home):
     assert home.client.head("stream").status_code == 403
     member.is_superuser = True
     assert home.client.get("library", params={"server": library.SERVER}).status_code == 200
+
+
+def test_fmp4_direct_stream_manifest_segments_and_mode_isolation(home, monkeypatch):
+    """
+    启用 mp4 复用器时原画关联 fMP4 直通源，保留外挂字幕，并严格隔离 .m4s / init.mp4 与 .ts 分片请求。
+
+    :param home: 含本地媒体库与授权成员的 HTTP 夹具
+    :param monkeypatch: 模拟 4K HEVC HDR + EAC3 探测结果与关键帧边界
+    """
+    monkeypatch.setattr(files, "conversion_capabilities", lambda: frozenset(
+        {"libx264", "scale", "format", "aac", "zscale", "tonemap", "mp4"}))
+    monkeypatch.setattr(files, "_probe", lambda *_: {
+        "format": {"duration": "18.1", "bit_rate": "42000000"},
+        "streams": [
+            {
+                "index": 0, "codec_type": "video", "codec_name": "hevc",
+                "profile": "Main 10", "pix_fmt": "yuv420p10le", "avg_frame_rate": "24000/1001",
+                "width": 3840, "height": 2160, "color_transfer": "smpte2084",
+            },
+            {"index": 1, "codec_type": "audio", "codec_name": "eac3", "tags": {"language": "eng"}},
+        ],
+    })
+    monkeypatch.setattr(files, "boundaries", lambda _path, _stamp, _duration, copy_video: (
+        (0.0, 6.006, 12.012, 18.1) if copy_video else (0, 6, 12, 18.1)
+    ))
+    captured: list[tuple[str, float, dict[str, object]]] = []
+
+    def fake_render(_path, offset, mode, *_, **options):
+        """
+        记录传入渲染层的模式与直通轨道参数。
+        """
+        captured.append((mode, offset, options))
+        return f"{mode}@{offset}".encode()
+
+    monkeypatch.setattr(files, "render", fake_render)
+
+    client = home.client
+    server = {"server": library.SERVER}
+    page = client.get("browse", params=server).json()["data"]
+    movie = next(item for item in page["items"] if item["item_type"] == "Movie")
+    detail = client.get("detail", params={**server, "itemid": movie["item_id"]}).json()["data"]
+    mkv_source = next(src for src in detail["media_sources"] if src["container"] == "mkv")
+    direct_id = mkv_source["direct_stream_source_id"]
+    assert direct_id == f'{mkv_source["id"]}_fmp4'
+    assert mkv_source["compatible_source_id"] == f'{mkv_source["id"]}_auto'
+    assert (mkv_source["streams"][0]["profile"], mkv_source["streams"][0]["bit_depth"]) == ("Main 10", 10)
+    direct_profile = next(src for src in detail["media_sources"] if src["id"] == direct_id)
+    assert direct_profile["container"] == "hls" and direct_profile["streams"] == []
+
+    info = client.get("stream-info", params={**server, "itemid": movie["item_id"], "media_source_id": direct_id}).json()["data"]
+    assert len(info["subtitles"]) == 1
+    playlist_url = info["content_url"]
+    manifest = client.get(playlist_url)
+    assert manifest.status_code == 200 and "#EXT-X-VERSION:7" in manifest.text
+    map_line = next(line for line in manifest.text.splitlines() if line.startswith("#EXT-X-MAP:URI="))
+    init_rel = map_line.split('"', 2)[1]
+    init_url = urljoin(playlist_url, init_rel)
+    assert client.head(init_url).headers["content-type"].startswith("video/mp4")
+    init_resp = client.get(init_url)
+    assert init_resp.status_code == 200 and init_resp.content == b"fmp4_init@0.0"
+    assert init_resp.headers["content-type"].startswith("video/mp4")
+
+    segments = [urljoin(playlist_url, line) for line in manifest.text.splitlines() if line.startswith("stream?")]
+    assert len(segments) == 3 and segments[1].endswith("&segment=1.m4s")
+    assert client.head(segments[1]).headers["content-type"].startswith("video/iso.segment")
+    seg_resp = client.get(segments[1])
+    assert seg_resp.status_code == 200 and seg_resp.content == b"fmp4@6.006"
+    assert seg_resp.headers["content-type"].startswith("video/iso.segment")
+    assert captured[-1][2]["video_codec"] == "hevc" and captured[-1][2]["copy_audio"] is False
+
+    # 跨模式扩展名与越界序号一律拒绝。
+    assert client.get(playlist_url + "&segment=0.ts").status_code == 404
+    assert client.get(playlist_url + "&segment=3.m4s").status_code == 404
+    ts_id = f'{mkv_source["id"]}_720'
+    ts_url = client.get("stream-info", params={**server, "itemid": movie["item_id"], "media_source_id": ts_id}).json()["data"]["content_url"]
+    assert client.get(ts_url + "&segment=init.mp4").status_code == 404
+    assert client.get(ts_url + "&segment=0.m4s").status_code == 404

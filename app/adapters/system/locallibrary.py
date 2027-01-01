@@ -9,6 +9,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import time
 from asyncio import AbstractEventLoop
@@ -71,7 +72,11 @@ _RENDER_SLOTS = BoundedSemaphore(2)
 _PROCESS_WAIT = 3.0
 _RENDER_TIMEOUT = 45
 _RENDER_BYTES = 32 * 1024 * 1024
+_DIRECT_RENDER_BYTES = 256 * 1024 * 1024
+_INIT_RENDER_BYTES = 4 * 1024 * 1024
 _RENDER_TTL = 20.0
+_FMP4_VIDEO_CODECS = frozenset({"h264", "hevc", "h265", "av1", "vp9"})
+_FMP4_MOVFLAGS = "empty_moov+default_base_moof+frag_keyframe+negative_cts_offsets"
 # 禁止媒体容器通过外部协议发起二次请求。
 _INPUT = ["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm,mpegts,avi,mpeg,mov,mp4,m4a,3gp,3g2,mj2"]
 # 仅供内部生成的临时回环地址使用，禁用代理和本机文件协议。
@@ -2737,6 +2742,55 @@ def backdrop_artwork(root: Path, path: Path, kind: str, sidecars: Optional[Sidec
     return _pick_image(root, names, sidecars)
 
 
+def _parse_bit_depth(row: dict[str, Any]) -> int | None:
+    """
+    从原始采样位深、像素格式或编码档位推断视频轨道位深。
+
+    :param row: 探测到的原始视频流字典
+    :return: 像素位深（8、10、12、16），无法判定时为空
+    """
+    raw_bits = row.get("bits_per_raw_sample")
+    if isinstance(raw_bits, (str, int)) and raw_bits not in ("", "0", 0):
+        with suppress(ValueError):
+            parsed = int(raw_bits)
+            if parsed in (8, 10, 12, 16):
+                return parsed
+    pix_fmt = str(row.get("pix_fmt") or "").lower()
+    if any(token in pix_fmt for token in ("p12", "12le", "12be")):
+        return 12
+    if any(token in pix_fmt for token in ("p10", "10le", "10be")):
+        return 10
+    if pix_fmt.startswith(("yuv", "nv12", "gbrp", "rgb", "bgr")):
+        return 8
+    if "10" in str(row.get("profile") or ""):
+        return 10
+    return None
+
+
+def _parse_frame_rate(raw: object) -> float | None:
+    """
+    将 ffprobe 有理数或浮点帧率归一化为有限正数。
+
+    :param raw: avg_frame_rate 原始字段，如 24000/1001
+    :return: 保留三位小数的平均帧率，无效时为空
+    """
+    if not isinstance(raw, (str, int, float)) or not raw:
+        return None
+    text = str(raw).strip()
+    try:
+        if "/" in text:
+            num_text, den_text = text.split("/", 1)
+            numerator, denominator = float(num_text), float(den_text)
+            if numerator <= 0 or denominator <= 0:
+                return None
+            fps = numerator / denominator
+        else:
+            fps = float(text)
+    except ValueError:
+        return None
+    return round(fps, 3) if 0 < fps <= 240 else None
+
+
 def _track(row: dict[str, Any]) -> MediaServerMediaStream:
     """
     归一化视频、音频与字幕信息，不转发可能含路径的附件。
@@ -2746,11 +2800,17 @@ def _track(row: dict[str, Any]) -> MediaServerMediaStream:
     """
     tags = row.get("tags", {})
     flags = row.get("disposition", {})
+    is_video = row.get("codec_type") == "video"
+    raw_profile = row.get("profile")
+    profile = str(raw_profile) if raw_profile not in (None, "", "unknown") else None
     dynamic_range = {"smpte2084": "PQ", "arib-std-b67": "HLG", "bt709": "SDR"}.get(row.get("color_transfer", ""))
     return MediaServerMediaStream(
         index=row.get("index"), type=row["codec_type"], codec=row.get("codec_name"),
         language=tags.get("language"), title=tags.get("title"), width=row.get("width"), height=row.get("height"),
         channels=row.get("channels"), channel_layout=row.get("channel_layout"), video_range=dynamic_range,
+        profile=profile,
+        bit_depth=_parse_bit_depth(row) if is_video else None,
+        frame_rate=_parse_frame_rate(row.get("avg_frame_rate")) if is_video else None,
         is_default=bool(flags.get("default")), is_forced=bool(flags.get("forced")),
     )
 
@@ -2784,7 +2844,8 @@ def _probe_input(location: str, options: list[str]) -> dict[str, Any]:
     :return: 媒体探测结果
     """
     command = ["ffprobe", "-v", "error", *options, "-show_entries",
-               "format=duration,bit_rate:stream=index,codec_type,codec_name,width,height,channels,channel_layout,"
+               "format=duration,bit_rate:stream=index,codec_type,codec_name,profile,bits_per_raw_sample,"
+               "avg_frame_rate,width,height,channels,channel_layout,"
                "color_transfer,color_space,pix_fmt:stream_tags=language,title:stream_disposition=default,forced:chapter=start_time:"
                "chapter_tags=title", "-of", "json", location]
     result = subprocess.run(command, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -2970,7 +3031,7 @@ def _populate_source(info: MediaServerMediaSource, path: Path, stamp: int,
 @lru_cache(maxsize=4)
 def _ffmpeg_capabilities(binary: str, stamp: int) -> frozenset[str]:
     """
-    读取当前可执行文件编入的编码器和滤镜。替换程序后自动重新检查。
+    读取当前可执行文件编入的编码器、滤镜和复用器。替换程序后自动重新检查。
 
     :param binary: 已定位的 FFmpeg 路径
     :param stamp: 程序最后修改时间
@@ -2979,7 +3040,7 @@ def _ffmpeg_capabilities(binary: str, stamp: int) -> frozenset[str]:
     del stamp
     names = set()
     with _process_slot(_PROBE_SLOTS):
-        for option in ("-encoders", "-filters"):
+        for option in ("-encoders", "-filters", "-muxers"):
             result = subprocess.run(
                 [binary, "-nostdin", "-hide_banner", option], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, check=True, timeout=5,
@@ -3022,9 +3083,20 @@ def supports_adaptive(duration: int, hdr: bool) -> bool:
     return required <= conversion_capabilities()
 
 
+def default_audio_track(streams: list[MediaServerMediaStream]) -> MediaServerMediaStream | None:
+    """
+    按播放器默认选轨顺序定位首条音轨，优先使用显式标记为默认的音频流。
+
+    :param streams: 媒体源探测到的全部轨道
+    :return: 默认音频轨道，无音轨时为空
+    """
+    audios = [track for track in streams if track.type == "audio"]
+    return next((track for track in audios if track.is_default), audios[0]) if audios else None
+
+
 def compatible(original: MediaServerMediaSource) -> list[MediaServerMediaSource]:
     """
-    为可转换视频列出副本，原画始终在前。保留原视频的版本只针对普通 H.264。
+    为可转换视频列出副本，原画始终在前。支持分段 MP4 复用时提供保留原视频码流的直通档以启用客户端硬件解码。
 
     :param original: 经过探测的源信息
     :return: 可按需生成的兼容版本
@@ -3035,8 +3107,15 @@ def compatible(original: MediaServerMediaSource) -> list[MediaServerMediaSource]
     features = conversion_capabilities()
     if not features:
         return []
-    audio = next((track for track in original.streams if track.type == "audio"), None)
+    audio = default_audio_track(original.streams)
     options: list[tuple[str, str]] = []
+    video_codec = (video.codec or "").lower()
+    audio_codec = (audio.codec or "").lower() if audio else ""
+    if "mp4" in features and video_codec in _FMP4_VIDEO_CODECS:
+        if not audio or audio_codec == "aac":
+            options.append(("fmp4", "原画直通 (fMP4) · 保留音画"))
+        elif "aac" in features:
+            options.append(("fmp4", "原画直通 (fMP4) · AAC 音频"))
     hdr = video.video_range in {"HLG", "PQ"}
     if video.codec == "h264" and not hdr and 0 < (original.bitrate or 0) < 16000000:
         if not audio or audio.codec == "aac":
@@ -3065,10 +3144,37 @@ def segment_times(duration: int) -> tuple[float, ...]:
     return (*starts, duration / 1000)
 
 
+def _keyframe_timestamp(line: bytes) -> float | None:
+    """
+    解析数据包头中的关键帧解码时间，兼容旧版单列帧时间戳探测结果。
+
+    :param line: ffprobe CSV 单行输出
+    :return: 关键帧起始秒数，非关键帧或无效行返回空值
+    """
+    stripped = line.strip()
+    if not stripped:
+        return None
+    columns = stripped.split(b",")
+    if len(columns) >= 3:
+        if b"K" not in columns[2]:
+            return None
+        for index in (1, 0):
+            token = columns[index].strip()
+            if token and (token[:1].isdigit() or token[:1] in (b"+", b"-")):
+                with suppress(ValueError):
+                    return max(0.0, float(token))
+        return None
+    if not stripped[:1].isdigit():
+        return None
+    with suppress(ValueError):
+        return float(columns[0])
+    return None
+
+
 @lru_cache(maxsize=48)
 def boundaries(path: Path, stamp: int, duration: int, copy_video: bool) -> tuple[float, ...]:
     """
-    保留视频时必须从关键帧开始。限时探测，失败时不输出无法独立解码的片段。
+    保留视频时必须从关键帧开始。通过数据包头限时扫描关键帧而不逐帧软解，失败时不输出无法独立解码的片段。
 
     :param path: 已校验的源文件
     :param stamp: 文件变更标识
@@ -3079,23 +3185,47 @@ def boundaries(path: Path, stamp: int, duration: int, copy_video: bool) -> tuple
     del stamp
     if not copy_video:
         return segment_times(duration)
-    command = ["ffprobe", "-v", "error", *_INPUT, "-threads", "2", "-skip_frame", "nokey",
-               "-select_streams", "v:0", "-show_frames", "-show_entries", "frame=best_effort_timestamp_time",
+    command = ["ffprobe", "-v", "error", *_INPUT, "-threads", "2", "-select_streams", "v:0",
+               "-show_packets", "-show_entries", "packet=pts_time,dts_time,flags",
                "-of", "csv=p=0", str(path)]
     with _process_slot(_PROBE_SLOTS):
         result = subprocess.run(command, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 check=True, timeout=25)
     points = [0.0]
+    min_step = SEGMENT_SECONDS - 0.25
     for line in result.stdout.splitlines():
-        if not line[:1].isdigit():
+        stamp_seconds = _keyframe_timestamp(line)
+        if stamp_seconds is None:
             continue
-        stamp_seconds = float(line.split(b",", 1)[0])
-        if points[-1] + SEGMENT_SECONDS <= stamp_seconds < duration / 1000 - 0.25:
+        if points[-1] + min_step <= stamp_seconds < duration / 1000 - 0.25:
             points.append(stamp_seconds)
     points.append(duration / 1000)
     if max(end - start for start, end in zip(points, points[1:])) > 15:
         raise ValueError("关键帧间隔过长")
     return tuple(points)
+
+
+def fmp4_playlist(url: str, points: tuple[float, ...]) -> bytes:
+    """
+    生成携带初始化段映射的分段 MP4（HLS v7 / CMAF）同源点播清单，供客户端原画直通硬件解码。
+
+    :param url: 不含身份凭据的同源相对地址
+    :param points: 含起点与终点的关键帧分片时间表
+    :return: UTF-8 编码的 HLS 媒体清单
+    """
+    lengths = [end - start for start, end in zip(points, points[1:])]
+    lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:7",
+        f"#EXT-X-TARGETDURATION:{math.ceil(max(lengths))}",
+        "#EXT-X-MEDIA-SEQUENCE:0",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        "#EXT-X-INDEPENDENT-SEGMENTS",
+        f'#EXT-X-MAP:URI="{url}&segment=init.mp4"',
+    ]
+    for index, seconds in enumerate(lengths):
+        lines.extend([f"#EXTINF:{seconds:.6f},", f"{url}&segment={index}.m4s"])
+    return ("\n".join([*lines, "#EXT-X-ENDLIST", ""])).encode()
 
 
 def playlist(url: str, points: tuple[float, ...]) -> bytes:
@@ -3235,9 +3365,89 @@ def _video_options(mode: str, hdr: bool, start: float, burn: BurnTrack | None) -
             "-maxrate", f"{peak}k", "-bufsize", f"{peak * 2}k"]
 
 
+def _split_fmp4_boxes(data: bytes) -> tuple[bytes, bytes]:
+    """
+    拆分分段 MP4 输出中的初始化头（ftyp/moov）与媒体片段（moof/mdat），剔除尾部随机访问索引。
+
+    :param data: FFmpeg 输出的分段 MP4 字节流
+    :return: (初始化段字节, 媒体分片字节)
+    """
+    init = bytearray()
+    media = bytearray()
+    offset = 0
+    total = len(data)
+    while offset + 8 <= total:
+        size, box_type = struct.unpack(">I4s", data[offset : offset + 8])
+        header = 8
+        if size == 1:
+            if offset + 16 > total:
+                raise ValueError("分段 MP4 扩展长度头不完整")
+            size = struct.unpack(">Q", data[offset + 8 : offset + 16])[0]
+            header = 16
+        elif size == 0:
+            size = total - offset
+        if size < header or offset + size > total:
+            raise ValueError("分段 MP4 盒子长度越界")
+        chunk = data[offset : offset + size]
+        if box_type in (b"ftyp", b"moov"):
+            init.extend(chunk)
+        elif box_type != b"mfra":
+            media.extend(chunk)
+        offset += size
+    if offset != total:
+        raise ValueError("分段 MP4 尾部存在未闭合字节")
+    return bytes(init), bytes(media)
+
+
+def _fmp4_command(path: Path, options: list[str], start: float, length: float, mode: str,
+                  video_codec: str | None, copy_audio: bool, audio_index: int | None) -> tuple[list[str], int]:
+    """
+    构造按需生成分段 MP4 初始化段或媒体分片的 FFmpeg 命令，保留原始视频码流供客户端硬件解码。
+
+    :param path: 已授权的本地媒体路径
+    :param options: 输入协议与封装白名单参数
+    :param start: 分片解码时间起点（秒）
+    :param length: 分片持续时长（秒）
+    :param mode: fmp4_init 或 fmp4
+    :param video_codec: 源视频轨道编码名，HEVC 需补齐 hvc1 标签以兼容浏览器与 Apple 解码器
+    :param copy_audio: 默认音轨是否已为可直接封装的 AAC
+    :param audio_index: 默认音轨在输入文件中的流序号
+    :return: (FFmpeg 参数列表, 输出字节上限)
+    """
+    audio_map = f"0:{audio_index}" if audio_index is not None and audio_index >= 0 else "0:a:0?"
+    video_args = ["-map", "0:v:0", "-c:v", "copy"]
+    if (video_codec or "").lower() in {"hevc", "h265"}:
+        video_args.extend(["-tag:v", "hvc1"])
+    audio_args = ["-map", audio_map, *(["-c:a", "copy"] if copy_audio else ["-c:a", "aac", "-ac", "2", "-b:a", "192k"])]
+    if mode == "fmp4_init":
+        command = [
+            "ffmpeg", "-nostdin", "-v", "error", *options, "-threads", "2",
+            "-i", str(path), "-t", "0.1", *video_args, *audio_args, "-threads", "2",
+            "-movflags", _FMP4_MOVFLAGS, "-f", "mp4", "-fs", str(_INIT_RENDER_BYTES), "pipe:1",
+        ]
+        return command, _INIT_RENDER_BYTES
+    pre_seek = max(0.0, start - 10.0)
+    seek_start = max(0.0, start - 0.0005)
+    seek_end = max(seek_start + 0.001, start + length - 0.0005)
+    movflags = f"{_FMP4_MOVFLAGS}+frag_discont" if start > 0 else _FMP4_MOVFLAGS
+    command = [
+        "ffmpeg", "-nostdin", "-v", "error", *options, "-threads", "2",
+        "-ss", f"{pre_seek:.6f}", "-copyts", "-i", str(path),
+    ]
+    if start > 0:
+        command.extend(["-ss", f"{seek_start:.6f}"])
+    command.extend([
+        "-to", f"{seek_end:.6f}", *video_args, *audio_args, "-threads", "2",
+        "-avoid_negative_ts", "disabled", "-output_ts_offset", f"{start:.6f}",
+        "-movflags", movflags, "-f", "mp4", "-fs", str(_DIRECT_RENDER_BYTES), "pipe:1",
+    ])
+    return command, _DIRECT_RENDER_BYTES
+
+
 def render(path: Path | AbstractContextManager[str], start: float, mode: str, hdr: bool = False, length: float = SEGMENT_SECONDS,
            burn: BurnTrack | None = None, *, remote: Optional[StorageDirectory] = None,
-           disconnect: Future[None] | None = None) -> bytes:
+           disconnect: Future[None] | None = None, video_codec: str | None = None,
+           copy_audio: bool = False, audio_index: int | None = None) -> bytes:
     """
     限并发、时长和输出大小，按需生成单张预览或独立媒体分片。
 
@@ -3249,6 +3459,9 @@ def render(path: Path | AbstractContextManager[str], start: float, mode: str, hd
     :param burn: 需要合成到画面的已授权字幕
     :param remote: SMB 来源，仅允许固定时间轴的视频重编码
     :param disconnect: 当前请求断连时停止无人使用的转码
+    :param video_codec: fMP4 直通时的源视频编码名
+    :param copy_audio: fMP4 直通时是否直接复制默认 AAC 音轨
+    :param audio_index: fMP4 直通时默认音轨的流序号
     :return: 本次请求的数据
     """
     if not isinstance(path, Path):
@@ -3278,12 +3491,21 @@ def render(path: Path | AbstractContextManager[str], start: float, mode: str, hd
         return _rendered_media.segment((path, revision, start, mode, hdr, length, None), render_shared, disconnect)
     stamp = _stamp(path.stat())
     caption = (burn.path, burn.index, burn.bitmap, _stamp(burn.path.stat())) if burn else None
-    return _rendered_media.segment((path, stamp, start, mode, hdr, length, caption),
-                                   lambda job: _render_process(path, start, mode, hdr, length, burn, job), disconnect)
+    direct = ((video_codec or "").lower(), copy_audio, audio_index) if mode in ("fmp4", "fmp4_init") else None
+    return _rendered_media.segment(
+        (path, stamp, start, mode, hdr, length, caption, direct),
+        lambda job: _render_process(
+            path, start, mode, hdr, length, burn, job,
+            video_codec=video_codec, copy_audio=copy_audio, audio_index=audio_index,
+        ),
+        disconnect,
+    )
 
 
 def _render_process(path: Path | AbstractContextManager[str], start: float, mode: str, hdr: bool,
-                    length: float, burn: BurnTrack | None, job: MediaRender) -> bytes:
+                    length: float, burn: BurnTrack | None, job: MediaRender, *,
+                    video_codec: str | None = None, copy_audio: bool = False,
+                    audio_index: int | None = None) -> bytes:
     """
     对已授权输入执行限并发、限时和限制输出大小的单次渲染。
 
@@ -3294,30 +3516,46 @@ def _render_process(path: Path | AbstractContextManager[str], start: float, mode
     :param length: 本片时长秒数
     :param burn: 需要合成的字幕轨
     :param job: 本片共享的转码进程及断连状态
+    :param video_codec: fMP4 直通时的源视频编码名
+    :param copy_audio: fMP4 直通时是否直接复制默认音轨
+    :param audio_index: fMP4 直通时默认音轨的流序号
     :return: 生成的完整分片或预览图
     """
     job.check()
     options = _INPUT if isinstance(path, Path) else _LOOPBACK_INPUT
-    command = ["ffmpeg", "-nostdin", "-v", "error", *options, "-threads", "2",
-               "-ss", str(start), "-i", str(path)]
-    if mode == "preview":
-        command.extend(["-frames:v", "1", "-vf", "scale=320:-2", "-f", "image2pipe", "-vcodec", "mjpeg"])
+    fmp4_mode = mode in ("fmp4", "fmp4_init")
+    if fmp4_mode:
+        if not isinstance(path, Path):
+            raise ValueError("远程输入不支持当前转换档位")
+        command, byte_limit = _fmp4_command(path, options, start, length, mode, video_codec, copy_audio, audio_index)
     else:
-        command.extend(["-t", str(length), *_video_options(mode, hdr, start, burn), "-map", "0:a:0?", "-threads", "2"])
-        command.extend(["-c:a", "copy"] if mode == "remux" else ["-c:a", "aac", "-ac", "2", "-b:a", "192k"])
-        command.extend(["-avoid_negative_ts", "disabled", "-output_ts_offset", str(start), "-f", "mpegts"])
-    command.extend(["-fs", str(_RENDER_BYTES), "pipe:1"])
+        byte_limit = _RENDER_BYTES
+        command = ["ffmpeg", "-nostdin", "-v", "error", *options, "-threads", "2",
+                   "-ss", str(start), "-i", str(path)]
+        if mode == "preview":
+            command.extend(["-frames:v", "1", "-vf", "scale=320:-2", "-f", "image2pipe", "-vcodec", "mjpeg"])
+        else:
+            command.extend(["-t", str(length), *_video_options(mode, hdr, start, burn), "-map", "0:a:0?", "-threads", "2"])
+            command.extend(["-c:a", "copy"] if mode == "remux" else ["-c:a", "aac", "-ac", "2", "-b:a", "192k"])
+            command.extend(["-avoid_negative_ts", "disabled", "-output_ts_offset", str(start), "-f", "mpegts"])
+        command.extend(["-fs", str(byte_limit), "pipe:1"])
     with _process_slot(_RENDER_SLOTS), ExitStack() as stack:
         job.check()
         directory = None
         if not isinstance(path, Path):
             command[command.index("-i") + 1] = stack.enter_context(path)
-        if burn and not burn.bitmap:
+        if burn and not burn.bitmap and not fmp4_mode:
             stat = burn.path.stat()
             captions = _captions(burn.path, burn.index, stat.st_mtime_ns, stat.st_size)
             directory = stack.enter_context(TemporaryDirectory(prefix="mp-captions-"))
             (Path(directory) / "captions.ass").write_bytes(captions)
         data = job.run(command, directory, _RENDER_TIMEOUT)
-    if len(data) >= _RENDER_BYTES:
+    if len(data) >= byte_limit:
         raise ValueError("分片超过大小限制")
+    if fmp4_mode:
+        init_data, segment_data = _split_fmp4_boxes(data)
+        payload = init_data if mode == "fmp4_init" else segment_data
+        if not payload:
+            raise ValueError("分段 MP4 输出为空")
+        return payload
     return data

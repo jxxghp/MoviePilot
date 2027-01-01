@@ -496,6 +496,9 @@ class MediaServerMediaStream(BaseModel):
     width: Optional[int] = Field(default=None, description="视频宽度（像素）")
     height: Optional[int] = Field(default=None, description="视频高度（像素）")
     video_range: Optional[str] = Field(default=None, description="视频动态范围，例如 SDR、HDR")
+    profile: Optional[str] = Field(default=None, description="轨道编码档位，例如 Main 10、High")
+    bit_depth: Optional[int] = Field(default=None, description="视频像素位深，例如 8、10、12")
+    frame_rate: Optional[float] = Field(default=None, description="视频平均帧率（fps）")
 
 
 class MediaServerMediaSource(BaseModel):
@@ -513,6 +516,11 @@ class MediaServerMediaSource(BaseModel):
         default=None,
         exclude_if=lambda value: value is None,
         description="当前原画对应的自适应兼容版本标识，仅在可用时返回",
+    )
+    direct_stream_source_id: Optional[str] = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="当前原画对应的 fMP4 视频直通版本标识，保留原始视频流以供客户端硬件解码",
     )
     direct_url: Optional[str] = Field(
         default=None,

@@ -512,7 +512,7 @@ def test_ffmpeg_build_features_control_hdr_profiles(tmp_path, monkeypatch):
         assert files.compatible(source) == []
         video.video_range = "SDR"
         assert [item.id for item in files.compatible(source)] == ["fixture_auto", "fixture_720"]
-        assert runner.call_count == 2
+        assert runner.call_count == 3
         video.video_range = "HLG"
         runner.return_value.stdout += b" .S zscale\n"
         newer = binary.stat().st_mtime_ns + 2000000000
@@ -1139,3 +1139,89 @@ def test_poster_command_failure_preserves_image(monkeypatch, failure):
     monkeypatch.setattr(files.subprocess, "run", process)
     assert files._resize_poster(data, 512) == expected
     assert process.call_count == (0 if failure == "missing" else 1)
+
+
+def test_fmp4_direct_stream_probe_playlist_and_render(video, monkeypatch):
+    """
+    探测高位深编码档位与帧率，按默认音轨生成 fMP4 原画直通清单、初始化头与媒体片段。
+
+    :param video: 临时媒体文件与命令桩
+    :param monkeypatch: 启用 mp4 复用器能力并隔离渲染缓存
+    """
+    import struct
+
+    path, runner = video
+    monkeypatch.setattr(files, "_rendered_media", files._RenderedMedia())
+    monkeypatch.setattr(files, "conversion_capabilities", lambda: frozenset(
+        {"libx264", "scale", "format", "aac", "zscale", "tonemap", "mp4"}))
+    info = {
+        "format": {"duration": "15.015", "bit_rate": "38000000"},
+        "streams": [
+            {
+                "index": 0, "codec_type": "video", "codec_name": "hevc",
+                "profile": "Main 10", "pix_fmt": "yuv420p10le", "avg_frame_rate": "24000/1001",
+                "width": 3840, "height": 2160, "color_transfer": "smpte2084",
+            },
+            {"index": 1, "codec_type": "audio", "codec_name": "aac", "disposition": {"default": 0}},
+            {"index": 2, "codec_type": "audio", "codec_name": "eac3", "disposition": {"default": 1}},
+        ],
+    }
+    runner.return_value.stdout = json.dumps(info).encode()
+    original = files.source(path, "uhd")
+    video_track = original.streams[0]
+    assert (video_track.profile, video_track.bit_depth, video_track.frame_rate, video_track.video_range) == (
+        "Main 10", 10, 23.976, "PQ"
+    )
+    profiles = files.compatible(original)
+    assert [row.id for row in profiles] == ["uhd_fmp4", "uhd_auto", "uhd_720"]
+    assert profiles[0].name == "原画直通 (fMP4) · AAC 音频" and profiles[0].streams == []
+
+    # 切换默认音轨为 AAC 时保留原音轨直通，同时验证 12-bit / 8-bit 与异常帧率分支。
+    original.streams[1].is_default = True
+    original.streams[2].is_default = False
+    assert files.compatible(original)[0].name == "原画直通 (fMP4) · 保留音画"
+    assert files._parse_bit_depth({"bits_per_raw_sample": "12"}) == 12
+    assert files._parse_bit_depth({"pix_fmt": "yuv420p"}) == 8
+    assert files._parse_frame_rate("0/0") is None and files._parse_frame_rate("59.94") == 59.94
+
+    # 数据包头扫描优先采用关键帧 DTS，跳过非关键帧并兼容 23.976fps B 帧重排偏移。
+    runner.return_value.stdout = (
+        b"0.000000,N/A,K__\n0.083000,0.042000,___\n6.006000,5.839000,K__\n"
+        b"11.970000,11.887000,___\n12.012000,11.845000,K__\n"
+    )
+    points = files.boundaries(path, 9, 15015, True)
+    assert points == (0.0, 5.839, 11.845, 15.015)
+    manifest = files.fmp4_playlist("stream?itemid=1&media_source_id=uhd_fmp4", points).decode()
+    assert "#EXT-X-VERSION:7" in manifest
+    assert '#EXT-X-MAP:URI="stream?itemid=1&media_source_id=uhd_fmp4&segment=init.mp4"' in manifest
+    assert "stream?itemid=1&media_source_id=uhd_fmp4&segment=0.m4s" in manifest
+    assert "stream?itemid=1&media_source_id=uhd_fmp4&segment=2.m4s" in manifest
+
+    def box(box_type: bytes, payload: bytes, large: bool = False) -> bytes:
+        """
+        构造标准或 64 位扩展长度的 ISO-BMFF 顶层盒子。
+        """
+        if large:
+            return struct.pack(">I4sQ", 1, box_type, 16 + len(payload)) + payload
+        return struct.pack(">I4s", 8 + len(payload), box_type) + payload
+
+    raw_mp4 = box(b"ftyp", b"isom") + box(b"moov", b"init") + box(b"moof", b"frag") + box(b"mdat", b"video", True) + box(b"mfra", b"idx")
+    runner.return_value.stdout = raw_mp4
+
+    init_bytes = files.render(path, 0.0, "fmp4_init", length=0.1, video_codec="hevc", copy_audio=False, audio_index=2)
+    assert init_bytes == box(b"ftyp", b"isom") + box(b"moov", b"init")
+    init_cmd = runner.call_args.args[0]
+    assert "-tag:v" in init_cmd and init_cmd[init_cmd.index("-tag:v") + 1] == "hvc1"
+    assert init_cmd[init_cmd.index("-c:a") + 1] == "aac" and "0:2" in init_cmd
+
+    seg_bytes = files.render(path, 5.839, "fmp4", length=6.006, video_codec="av1", copy_audio=True, audio_index=1)
+    assert seg_bytes == box(b"moof", b"frag") + box(b"mdat", b"video", True)
+    seg_cmd = runner.call_args.args[0]
+    assert "-tag:v" not in seg_cmd
+    assert seg_cmd[seg_cmd.index("-c:v") + 1] == "copy"
+    assert seg_cmd[seg_cmd.index("-c:a") + 1] == "copy" and "0:1" in seg_cmd
+    assert "+frag_discont" in seg_cmd[seg_cmd.index("-movflags") + 1]
+    assert seg_cmd[seg_cmd.index("-fs") + 1] == str(files._DIRECT_RENDER_BYTES)
+
+    with pytest.raises(ValueError, match="分段 MP4"):
+        files._split_fmp4_boxes(b"\x00\x00\x00\x20ftyp")
