@@ -67,6 +67,10 @@ class ServiceClientInfo(BaseModel):
 
     name: Optional[str] = Field(default=None, description="实例名称")
     type: Optional[str] = Field(default=None, description="服务类型")
+    mode: Optional[str] = Field(
+        default=None,
+        description="连接模式；绿联区分 internal（账号模式）与 media_service（媒体库服务）",
+    )
 
 
 class ProgressKeyData(BaseModel):

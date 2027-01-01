@@ -739,6 +739,7 @@ async def classify_source(
     "/clients",
     summary="查询可用下载器",
     response_model=List[_SchemaServiceClientInfo],
+    response_model_exclude_none=True,
 )
 async def clients(
     _: ApiPrincipal = Depends(require_web_operation_async("download.clients")),

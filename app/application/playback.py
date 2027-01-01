@@ -357,6 +357,16 @@ def _is_ugreen_media_service_config(config: Optional[Mapping[str, Any]]) -> bool
     return parsed.port == 9443
 
 
+def resolve_ugreen_connection_mode(config: Optional[Mapping[str, Any]]) -> str:
+    """
+    解析绿联媒体服务器的连接模式，供前端区分账号模式与媒体库服务模式。
+
+    :param config: 媒体服务器原始配置字典
+    :return: media_service（Emby 兼容媒体库服务）或 internal（绿联 NAS 账号）
+    """
+    return "media_service" if _is_ugreen_media_service_config(config) else "internal"
+
+
 def resolve_server_sync_mode(
     server_type: Optional[str],
     credential: Optional[MediaServerUserCredential],

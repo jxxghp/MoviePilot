@@ -101,6 +101,7 @@ from app.application.playback import (
     list_user_mediaserver_bindings,
     mark_user_mediaserver_credential_invalid,
     resolve_server_sync_mode,
+    resolve_ugreen_connection_mode,
     save_user_mediaserver_credential,
 )
 from app.application.playbackcontrol import PlaybackDenied, PlaybackSnapshot, local_playback
@@ -2982,6 +2983,8 @@ def edit_local_libraries(
     "/clients",
     summary="查询可用媒体服务器",
     response_model=List[_SchemaServiceClientInfo],
+    # 连接模式仅绿联需要，其余类型的 mode 为 None 时不出现在响应里，保持原有结构不变。
+    response_model_exclude_none=True,
 )
 def clients(
     _: _SchemaTokenPayload = Depends(require_library),
@@ -2997,4 +3000,11 @@ def clients(
     :return: 已启用媒体服务器的名称和类型列表
     """
     with media_library_scope(member=_):
-        return [{"name": conf.name, "type": conf.type} for conf in get_mediaserver_configs()]
+        clients: List[dict[str, Any]] = []
+        for conf in get_mediaserver_configs():
+            client: dict[str, Any] = {"name": conf.name, "type": conf.type}
+            # 绿联需要区分账号模式与媒体库服务模式，供浏览器端提示是否可播放。
+            if str(conf.type or "").casefold() == "ugreen":
+                client["mode"] = resolve_ugreen_connection_mode(conf.config)
+            clients.append(client)
+        return clients
