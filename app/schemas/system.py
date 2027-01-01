@@ -4,11 +4,16 @@
 
 from dataclasses import dataclass
 from datetime import datetime as _DateTime
+from typing import Annotated as _Annotated
 from typing import Any, Literal, Optional
+from typing import TypeVar as _TypeVar
 from uuid import uuid4 as _uuid4
 
+from pydantic import AfterValidator as _AfterValidator
 from pydantic import BaseModel, Field, field_validator
 from pydantic import ConfigDict as _ConfigDict
+from pydantic import with_config as _with_config
+from typing_extensions import TypedDict as _TypedDict
 
 from app.schemas.channel import InteractionPolicy as _InteractionPolicy
 from app.schemas.channel import NotificationRule as _NotificationRule
@@ -150,6 +155,126 @@ class SystemEnvironmentUpdateData(BaseModel):
 
     success_updates: dict[str, tuple[Optional[bool], str]] = Field(default_factory=dict, description="更新成功的环境项")
     failed_updates: dict[str, tuple[Optional[bool], str]] = Field(default_factory=dict, description="更新失败的环境项")
+
+
+_Option = _TypeVar("_Option", bound=str)
+
+
+def _unique_artwork_options(options: list[_Option]) -> list[_Option]:
+    """
+    按选择顺序去重，文件名跟随来源时只保留一个选项。
+
+    :param options: 已通过当前图片类型白名单校验的名称或位置
+    :return: 按首次出现顺序排列的选项
+    :raises ValueError: 跟随来源与指定文件名同时出现
+    """
+    unique = list(dict.fromkeys(options))
+    if "source" in unique and len(unique) > 1:
+        raise ValueError("跟随来源不能与其他文件名同时使用")
+    return unique
+
+
+_OptionList = _Annotated[list[_Option], Field(min_length=1), _AfterValidator(_unique_artwork_options)]
+_PosterNames = _OptionList[Literal["poster", "folder", "cover"]]
+_LocationList = _OptionList[Literal["season", "root"]]
+
+
+@_with_config(extra="forbid")
+class _ArtworkNames(_TypedDict, total=False):
+    """
+    各层级允许的图片文件名主体，省略的类型沿用来源命名。
+
+    :ivar movie_poster: 电影海报，支持视频同名和视频名加后缀
+    :ivar movie_backdrop: 电影普通背景图，不含独立的 4K 背景
+    :ivar movie_logo: 电影标志
+    :ivar movie_banner: 电影横幅
+    :ivar movie_thumb: 电影缩略图
+    :ivar movie_clearart: 电影透明艺术图
+    :ivar movie_disc: 电影光盘图
+    :ivar tv_poster: 整剧海报
+    :ivar tv_backdrop: 整剧普通背景图，不含独立的 4K 背景
+    :ivar tv_logo: 整剧标志
+    :ivar tv_thumb: 整剧缩略图
+    :ivar season_poster: 季目录海报
+    :ivar season_banner: 季横幅
+    :ivar season_thumb: 季缩略图
+    :ivar season_backdrop: 季背景图
+    :ivar episode_thumb: 单集缩略图，支持视频同名和视频名加缩略图后缀
+    """
+
+    movie_poster: _OptionList[Literal["poster", "folder", "cover", "movie", "video", "video-poster"]]
+    movie_backdrop: _OptionList[
+        Literal["source", "backdrop", "fanart", "video-backdrop", "video-fanart"]
+    ]
+    movie_logo: _OptionList[
+        Literal["source", "logo", "clearlogo", "video-logo", "video-clearlogo"]
+    ]
+    movie_banner: _OptionList[Literal["banner", "video-banner"]]
+    movie_thumb: _OptionList[
+        Literal["source", "thumb", "landscape", "video-thumb", "video-landscape"]
+    ]
+    movie_clearart: _OptionList[Literal["clearart", "video-clearart"]]
+    movie_disc: _OptionList[Literal["source", "disc", "cdart", "video-disc", "video-cdart"]]
+    tv_poster: _PosterNames
+    tv_backdrop: _OptionList[Literal["source", "backdrop", "fanart"]]
+    tv_logo: _OptionList[Literal["source", "logo", "clearlogo"]]
+    tv_thumb: _OptionList[Literal["source", "thumb", "landscape"]]
+    season_poster: _PosterNames
+    season_banner: _OptionList[Literal["banner"]]
+    season_thumb: _OptionList[Literal["thumb", "landscape"]]
+    season_backdrop: _OptionList[Literal["backdrop", "fanart"]]
+    episode_thumb: _OptionList[Literal["video", "video-thumb"]]
+
+
+@_with_config(extra="forbid")
+class _SeasonLocations(_TypedDict, total=False):
+    """
+    各类季图片的保存位置，省略的类型按全局开关决定是否另存到剧集根目录。
+
+    :ivar season_poster: 季海报，根目录固定使用 poster
+    :ivar season_banner: 季横幅
+    :ivar season_thumb: 季缩略图，包含 landscape
+    :ivar season_backdrop: 季背景图，包含 fanart
+    """
+
+    season_poster: _LocationList
+    season_banner: _LocationList
+    season_thumb: _LocationList
+    season_backdrop: _LocationList
+
+
+class _ArtworkPreferences(BaseModel):
+    """
+    仅在电影和整剧的现有图片候选中筛选，无匹配时保留来源默认图片。
+    """
+
+    model_config = _ConfigDict(extra="forbid")
+
+    poster_resolution: Literal["default", "high"] = Field(default="default", description="海报按默认规则或优先最大像素面积")
+    backdrop_resolution: Literal["default", "1080p", "4k"] = Field(default="default", description="普通背景图的首选分辨率")
+    textless_backdrop: bool = Field(default=False, strict=True, description="优先选择语言标记为无文字的普通背景图")
+
+
+class ScrapingArtwork(BaseModel):
+    """
+    影视图片刮削偏好。首选模块缺图时依次使用其余可用模块，写入策略独立配置。
+    """
+
+    model_config = _ConfigDict(extra="forbid")
+
+    sources: dict[
+        Literal["movie_poster", "movie_backdrop", "movie_logo", "tv_poster", "tv_backdrop", "tv_logo", "season_poster"],
+        Literal["themoviedb", "fanart"],
+    ] = Field(default_factory=dict, description="按层级和图片类型指定首选模块，省略时跟随模块优先级")
+    names: _ArtworkNames = Field(
+        default_factory=_ArtworkNames,
+        description="非空数组指定全部文件名，source 只能单选。省略的类型沿用兼容别名设置。扩展名由图片内容决定",
+    )
+    season_locations: _SeasonLocations = Field(
+        default_factory=_SeasonLocations,
+        description="按季图片类型选择季目录 season、剧集根目录 root 或两者，根目录自动加季前缀，海报固定为 poster",
+    )
+    preferences: _ArtworkPreferences = Field(default_factory=_ArtworkPreferences, description="电影和整剧的图片筛选偏好")
 
 
 class SystemSettingsUpdateRequest(BaseModel):

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Optional, Tuple, cast
 from xml.dom import minidom
 
+from app.domain.artwork import season_artwork_prefix
 from app.domain.context import MediaInfo
 from app.domain.meta.metabase import MetaBase
 from app.foundation.dom import DomUtils
@@ -105,6 +106,8 @@ class TmdbScraper:
         mediainfo: MediaInfo,
         season: Optional[int] = None,
         episode: Optional[int] = None,
+        *,
+        image_candidates: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, str]:
         """
         生成图片文件名到下载地址的映射。
@@ -114,6 +117,7 @@ class TmdbScraper:
         :param mediainfo: 媒体信息；主海报或背景缺失时可能原地补充图片路径
         :param season: 需要季图时提供；None 表示主媒体图片
         :param episode: 非零且提供季号时查询单集截图
+        :param image_candidates: 可选的主媒体候选收集列表，只追加本次补图和原语言请求已返回的图片清单
         :return: 文件名与图片地址的字典；没有图片时返回空字典
         """
         images: dict[str, str] = {}
@@ -146,41 +150,36 @@ class TmdbScraper:
                     if poster_name and poster_url:
                         images[poster_name] = poster_url
         else:
-            self.__ensure_main_images(mediainfo)
-            for attr_name, attr_value in vars(mediainfo).items():
-                if (
-                    attr_value
-                    and attr_name.endswith("_path")
-                    and isinstance(attr_value, str)
-                    and attr_value.startswith("http")
-                ):
-                    image_name = (
-                        attr_name.replace("_path", "") + Path(attr_value).suffix
-                    )
-                    images[image_name] = attr_value
-
-            if get_runtime_setting('TMDB_SCRAP_ORIGINAL_IMAGE') and mediainfo.tmdb_id is not None:
-                _mediainfo = self.original_tmdb(mediainfo).get_info(
-                    mediainfo.type, mediainfo.tmdb_id
-                )
-                if _mediainfo:
-                    for attr_name, attr_value in _mediainfo.items():
-                        if attr_name.endswith("_path") and attr_value is not None:
-                            image_url = get_runtime_setting('TMDB_IMAGE_URL')(attr_value)
-                            image_name = (
-                                attr_name.replace("_path", "") + Path(image_url).suffix
-                            )
-                            images[image_name] = image_url
+            supplemental = self.__ensure_main_images(mediainfo)
+            if image_candidates is not None and supplemental:
+                image_candidates.append(supplemental)
+            paths = {
+                name: value for name, value in vars(mediainfo).items()
+                if name.endswith("_path") and isinstance(value, str) and value.startswith("http")
+            }
+            if get_runtime_setting("TMDB_SCRAP_ORIGINAL_IMAGE") and mediainfo.tmdb_id is not None:
+                original = self.original_tmdb(mediainfo).get_info(mediainfo.type, mediainfo.tmdb_id)
+                if image_candidates is not None and original and isinstance(original.get("images"), dict):
+                    image_candidates.append(original["images"])
+                for name, value in (original or {}).items():
+                    if name.endswith("_path") and value:
+                        paths[name] = get_runtime_setting("TMDB_IMAGE_URL")(value)
+            # 原语言与默认语言图片格式可能不同，先按字段覆盖再推导文件名。
+            for name, url in paths.items():
+                images[f"{name.removesuffix('_path')}{Path(url).suffix}"] = url
         return images
 
-    def __ensure_main_images(self, mediainfo: MediaInfo) -> None:
+    def __ensure_main_images(self, mediainfo: MediaInfo) -> Optional[dict[str, Any]]:
         """
         主媒体图片缺失时从 TMDB images 接口回填，避免当前语言没有图时只生成 NFO。
+
+        :param mediainfo: 需要补齐主图的媒体信息
+        :return: 本次补图获得的图片清单，无请求或无结果时返回 None
         """
         if not mediainfo or not mediainfo.tmdb_id:
-            return
+            return None
         if mediainfo.poster_path and mediainfo.backdrop_path:
-            return
+            return None
         if mediainfo.type == MediaType.MOVIE:
             image_info = self.default_tmdb.get_movie_images(
                 mediainfo.tmdb_id,
@@ -192,7 +191,7 @@ class TmdbScraper:
                 original_language=mediainfo.original_language,
             )
         if not image_info:
-            return
+            return None
         if not mediainfo.poster_path:
             poster_path = self.__pick_best_image_path(image_info.get("posters"))
             if poster_path:
@@ -201,6 +200,7 @@ class TmdbScraper:
             backdrop_path = self.__pick_best_image_path(image_info.get("backdrops"))
             if backdrop_path:
                 mediainfo.backdrop_path = get_runtime_setting('TMDB_IMAGE_URL')(backdrop_path)
+        return image_info
 
     @staticmethod
     def __pick_best_image_path(
@@ -233,16 +233,10 @@ class TmdbScraper:
         :param season: 季号；0 使用 season-specials-poster 命名，其余至少补足两位
         :return: 海报文件名和地址二元组；无海报路径时为两个空字符串
         """
-        sea_seq = str(season).rjust(2, "0")
         if poster_path := seasoninfo.get("poster_path"):
             ext = Path(poster_path).suffix
             url = get_runtime_setting('TMDB_IMAGE_URL')(poster_path)
-            # S0海报格式不同
-            if season == 0:
-                image_name = f"season-specials-poster{ext}"
-            else:
-                image_name = f"season{sea_seq}-poster{ext}"
-            return image_name, url
+            return f"{season_artwork_prefix(season)}poster{ext}", url
         return "", ""
 
     @staticmethod

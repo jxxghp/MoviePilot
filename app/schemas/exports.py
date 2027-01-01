@@ -419,6 +419,7 @@ SCHEMA_EXPORTS = {
     'RuleTestLevel': ('app.schemas.system', 'RuleTestLevel'),
     'ScheduleInfo': ('app.schemas.dashboard', 'ScheduleInfo'),
     'ScheduleProgress': ('app.schemas.dashboard', 'ScheduleProgress'),
+    'ScrapingArtwork': ('app.schemas.system', 'ScrapingArtwork'),
     'SearchDiagnosticCounts': ('app.schemas.search', 'SearchDiagnosticCounts'),
     'SearchDiagnosticRejection': ('app.schemas.search', 'SearchDiagnosticRejection'),
     'SearchDiagnosticRuleGroup': ('app.schemas.search', 'SearchDiagnosticRuleGroup'),

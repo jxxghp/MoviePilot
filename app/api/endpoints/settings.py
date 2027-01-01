@@ -77,14 +77,16 @@ async def set_setting(
     value: Annotated[Union[list[Any], dict[str, Any], bool, int, str] | None, Body()] = None,
     _: ApiPrincipal = Depends(get_current_active_superuser_async),
     runtime: HostRuntime = Depends(get_host_runtime),
-    expected_revision: Annotated[str | None, Query(description="通知模板保存必须携带读取时的修订标识")] = None,
+    expected_revision: Annotated[str | None, Query(description="读取时的修订标识，通知模板必填，刮削图片偏好可选")] = None,
 ) -> _SchemaResponse[Any]:
     """
     更新系统设置（仅管理员）。
+
+    通知模板和刮削图片偏好通过登记的设置合同校验，修订冲突返回 HTTP 409。
     """
     if key == SystemConfigKey.Notifications.value:
         return await _save_app_notifications(value)
-    if key == SystemConfigKey.NotificationTemplates.value:
+    if key in {SystemConfigKey.NotificationTemplates.value, SystemConfigKey.ScrapingArtwork.value}:
         try:
             data = await _settings_service(runtime).update(
                 setting_key=key, value=value, expected_revision=expected_revision,
