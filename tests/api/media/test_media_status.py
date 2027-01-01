@@ -465,3 +465,97 @@ async def test_cold_status_never_converts_and_warm_status_respects_groups_and_se
     assert warm[1].seasons == {2: "normal"}
     convert.assert_not_awaited()
     mapping_port.async_query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_disabled_external_server_is_skipped_and_falls_back_to_local_library(db, monkeypatch):
+    """
+    禁用 Emby 后即使数据库仍残留旧同步记录，状态与存在查询也必须跳过已禁用服务器并回退到本地媒体库。
+    """
+    from app.api.endpoints import mediaserver as mediaserver_endpoint
+    from app.application.mediaserver import MediaServerQueryService
+    from app.schemas.mediaserver import LOCAL_MEDIA_SERVER
+    from app.schemas.system import MediaServerConf
+    from app.schemas.token import TokenPayload
+
+    db.add(
+        MediaServerItem(
+            server="Emby", item_id="emby-999", media_source="themoviedb", media_id="999",
+            title="饥饿游戏：收获日出", year="2026", item_type="电影",
+        ),
+        MediaServerItem(
+            server="Plex", item_id="plex-888", media_source="themoviedb", media_id="888",
+            title="另一部电影", year="2026", item_type="电影",
+        ),
+    )
+
+    local_movie = LibraryCandidate(
+        "themoviedb", "999", "饥饿游戏：收获日出", "2026", "电影",
+        LOCAL_MEDIA_SERVER, "local-999", frozenset(),
+    )
+
+    async def fake_local_candidates(_token, ids, _titles):
+        """
+        模拟当前成员本地媒体库已收录 999。
+        """
+        return [local_movie] if "999" in ids else []
+
+    monkeypatch.setattr(media, "member_candidates", fake_local_candidates)
+    monkeypatch.setattr(mediaserver_endpoint, "member_candidates", fake_local_candidates)
+    monkeypatch.setattr(
+        "app.application.mediaserver.get_mediaserver_configs",
+        lambda include_disabled=False: [
+            MediaServerConf(name="Emby", type="emby", enabled=False),
+        ] if include_disabled else [],
+    )
+
+    actor = SimpleNamespace(id=7, name="alice", is_superuser=False, permissions={"library": True})
+    query_items = [
+        MediaStatusQuery(media_source="themoviedb", media_id="999", title="饥饿游戏：收获日出", year="2026", mtype="电影"),
+        MediaStatusQuery(media_source="themoviedb", media_id="888", title="另一部电影", year="2026", mtype="电影"),
+    ]
+    rows = await _read(query_items, actor)
+    assert (rows[0].server, rows[0].item_id) == (LOCAL_MEDIA_SERVER, "local-999")
+    assert (rows[1].server, rows[1].item_id) == (None, None)
+
+    async with async_session_scope() as session:
+        query_service = MediaServerQueryService(MediaServerOper(session))
+        resp = await mediaserver_endpoint.exists_local(
+            title="饥饿游戏：收获日出",
+            year="2026",
+            mtype="电影",
+            media_source=MediaSource.TMDB,
+            media_id="999",
+            season=None,
+            service=query_service,
+            _=TokenPayload(sub=7, username="alice"),
+        )
+    assert resp.success is True
+    assert resp.data == {"item": {"id": "local-999", "server": LOCAL_MEDIA_SERVER}}
+
+    # 启用 Plex、保持 Emby 禁用时：999 仍回退本地，888 命中 Plex，不能命中已禁用的 Emby。
+    monkeypatch.setattr(
+        "app.application.mediaserver.get_mediaserver_configs",
+        lambda include_disabled=False: [
+            MediaServerConf(name="Emby", type="emby", enabled=False),
+            MediaServerConf(name="Plex", type="plex", enabled=True),
+        ] if include_disabled else [MediaServerConf(name="Plex", type="plex", enabled=True)],
+    )
+    rows_with_plex = await _read(query_items, actor)
+    assert (rows_with_plex[0].server, rows_with_plex[0].item_id) == (LOCAL_MEDIA_SERVER, "local-999")
+    assert (rows_with_plex[1].server, rows_with_plex[1].item_id) == ("Plex", "plex-888")
+
+    async with async_session_scope() as session:
+        query_service = MediaServerQueryService(MediaServerOper(session))
+        resp_plex = await mediaserver_endpoint.exists_local(
+            title="另一部电影",
+            year="2026",
+            mtype="电影",
+            media_source=MediaSource.TMDB,
+            media_id="888",
+            season=None,
+            service=query_service,
+            _=TokenPayload(sub=7, username="alice"),
+        )
+    assert resp_plex.success is True
+    assert resp_plex.data == {"item": {"id": "plex-888", "server": "Plex"}}

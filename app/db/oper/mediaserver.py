@@ -2,7 +2,7 @@
 媒体服务器条目缓存的数据访问入口，适配调用方会话及兼容事务执行器。
 """
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from itertools import batched
 from typing import TYPE_CHECKING, Any, Optional, Union, cast
 from uuid import uuid4
@@ -501,6 +501,7 @@ class MediaServerOper(DbOper):
         """
         异步判断媒体服务器数据是否存在，来源身份未命中时按标题信息跨来源回退。
         """
+        servers = cast(Optional[Collection[str]], kwargs.get("servers"))
         if kwargs.get("media_source") and kwargs.get("media_id"):
             item = await self._execute_async_query(
                 lambda session: MediaServerItem.async_exist_by_media_identity(
@@ -509,6 +510,7 @@ class MediaServerOper(DbOper):
                     media_id=cast(str, kwargs.get("media_id")),
                     mtype=cast(Optional[str], kwargs.get("mtype")),
                     server=kwargs.get("server"),
+                    servers=servers,
                 )
             )
             if not item and kwargs.get("title") and kwargs.get("year"):
@@ -522,6 +524,7 @@ class MediaServerOper(DbOper):
                             year=cast(str | int, kwargs.get("year")),
                             media_source=cast("MediaSource | str", kwargs["media_source"]),
                             server=kwargs.get("server"),
+                            servers=servers,
                         )
                     ),
                     kwargs.get("season"),
@@ -535,6 +538,7 @@ class MediaServerOper(DbOper):
                     mtype=cast(Optional[str], kwargs.get("mtype")),
                     year=cast(Optional[str | int], kwargs.get("year")),
                     server=kwargs.get("server"),
+                    servers=servers,
                 )
             )
         else:
@@ -558,7 +562,12 @@ class MediaServerOper(DbOper):
         return str(item.item_id)
 
     async def async_card_items(
-        self, media_ids: set[str], titles: set[str], include_seasons: bool,
+        self,
+        media_ids: set[str],
+        titles: set[str],
+        include_seasons: bool,
+        *,
+        servers: Optional[Collection[str]] = None,
     ) -> list[LibraryCandidate]:
         """
         用标识和标题索引一次读取候选集。无需选季时跳过可能很大的季集 JSON。
@@ -566,16 +575,26 @@ class MediaServerOper(DbOper):
         :param media_ids: 卡片标识与本机已知的 TMDB 目标标识
         :param titles: 需要回退的标题集合
         :param include_seasons: 本批是否需检查季号
+        :param servers: 允许命中的外部媒体服务器名称集合；传入空集合时不查询，传入 None 时保持全外部库查询
         :return: 按主键排序的轻量媒体库候选
         """
         if not media_ids and not titles:
             return []
+        if servers is not None and not servers:
+            return []
         item = MediaServerItem
+        server_filter = (
+            item.server.in_(tuple(servers))
+            if servers is not None
+            else or_(item.server.is_(None), item.server != LOCAL_MEDIA_SERVER)
+        )
         statement = select(
             item.media_source, item.media_id, item.title, item.year, item.item_type, item.server, item.item_id,
             item.seasoninfo if include_seasons else literal(None),
-        ).where(or_(item.media_id.in_(media_ids), item.title.in_(titles)),
-                or_(item.server.is_(None), item.server != LOCAL_MEDIA_SERVER)).order_by(item.id)
+        ).where(
+            or_(item.media_id.in_(media_ids), item.title.in_(titles)),
+            server_filter,
+        ).order_by(item.id)
         rows = await self._execute_async_query(lambda session: session.execute(statement))
         return [
             LibraryCandidate(source, media_id, title, year, mtype, server or "", item_id,

@@ -3,7 +3,7 @@
 """
 
 from collections import defaultdict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from typing import Literal, Optional, Protocol
 
@@ -86,7 +86,12 @@ class CardLibraryPort(Protocol):
     """
 
     async def async_card_items(
-        self, media_ids: set[str], titles: set[str], include_seasons: bool,
+        self,
+        media_ids: set[str],
+        titles: set[str],
+        include_seasons: bool,
+        *,
+        servers: Optional[Collection[str]] = None,
     ) -> list[LibraryCandidate]:
         """
         一次读取命中标识或标题的条目，按主键升序排列。
@@ -94,6 +99,7 @@ class CardLibraryPort(Protocol):
         :param media_ids: 原生及已有映射对应的标识集合，返回后再限定来源
         :param titles: 需要标题回退的影视名称
         :param include_seasons: 是否需要检查已有季
+        :param servers: 允许命中的外部媒体服务器名称集合；省略时不额外限定服务器集合
         :return: 本地条目投影，两个集合都空时不查询
         """
         ...
@@ -315,6 +321,7 @@ class MediaStatusService:
         cached_mappings: Optional[Callable[[set[_Identity]], tuple[MediaMapping, ...]]],
         include_library: bool = True,
         local_candidates: Optional[Callable[[set[str], set[str]], Awaitable[list[LibraryCandidate]]]] = None,
+        enabled_servers: Optional[Collection[str]] = None,
     ) -> list[MediaStatusResult]:
         """
         同批重复项只解析一次，所有候选分别批量读取，再按原顺序展开。
@@ -325,6 +332,7 @@ class MediaStatusService:
         :param cached_mappings: 本机关系快照读取器，未装配时跳过跨源确认
         :param include_library: 当前账号是否可查询媒体库，关闭时只处理订阅状态
         :param local_candidates: 仅返回当前已认证账号可见的本地条目，省略时不查询本地目录
+        :param enabled_servers: 允许命中的外部媒体服务器名称集合；传入空集合时直接跳过外部库缓存
         :return: 与输入等长且顺序相同的轻量状态
         """
         keys = [item.model_dump_json(exclude_none=True) for item in items]
@@ -344,7 +352,15 @@ class MediaStatusService:
         seasons = any(item.season is not None for item in library_items) or any(
             target and target.season is not None for target in targets.values()
         )
-        candidates = await self._library.async_card_items(ids, titles, seasons) if include_library and (ids or titles) else []
+        if include_library and (ids or titles):
+            if enabled_servers is None:
+                candidates = await self._library.async_card_items(ids, titles, seasons)
+            elif enabled_servers:
+                candidates = await self._library.async_card_items(ids, titles, seasons, servers=enabled_servers)
+            else:
+                candidates = []
+        else:
+            candidates = []
         if include_library and local_candidates and (ids or titles):
             candidates = [*candidates, *await local_candidates(ids, titles)]
         library = _Candidates(candidates)

@@ -703,3 +703,63 @@ def test_disabled_music_sync_skips_music_servers_and_libraries(monkeypatch):
     assert [library.id for library in contexts["video"][0]] == ["video"]
     chain.librarys.assert_called_once()
     repository.delete_excluded_servers.assert_called_once_with(["video", "music"])
+
+
+def test_config_changed_cleans_disabled_or_removed_mediaserver_cache(monkeypatch):
+    """
+    修改媒体服务器配置禁用或移除 Emby 时，立即清理其同步缓存，不等待下一次定时同步。
+    """
+    from unittest.mock import Mock
+
+    from app.runtime.events import Event
+    from app.schemas.event import ConfigChangeEventData
+    from app.schemas.types import EventType, SystemConfigKey
+
+    chain = object.__new__(MediaServerChain)
+    repository = Mock()
+    repository.delete_excluded_servers.return_value = 3
+    chain.media_server_repository = repository
+
+    # 仅保留启用的服务器，忽略禁用项
+    chain.cleanup_disabled_servers(
+        Event(
+            EventType.ConfigChanged,
+            ConfigChangeEventData(
+                key={SystemConfigKey.MediaServers.value},
+                value=[
+                    {"name": "Emby", "type": "emby", "enabled": False},
+                    {"name": "Plex", "type": "plex", "enabled": True},
+                ],
+                change_type="update",
+            ),
+        )
+    )
+    repository.delete_excluded_servers.assert_called_once_with(["Plex"])
+
+    # 全部禁用或清空列表时传入空列表清理所有外部服务器缓存
+    repository.reset_mock()
+    chain.cleanup_disabled_servers(
+        Event(
+            EventType.ConfigChanged,
+            ConfigChangeEventData(
+                key={SystemConfigKey.MediaServers.value},
+                value=[],
+                change_type="update",
+            ),
+        )
+    )
+    repository.delete_excluded_servers.assert_called_once_with([])
+
+    # 非 MediaServers 配置变更不触发清理
+    repository.reset_mock()
+    chain.cleanup_disabled_servers(
+        Event(
+            EventType.ConfigChanged,
+            ConfigChangeEventData(
+                key={SystemConfigKey.Downloaders.value},
+                value=[],
+                change_type="update",
+            ),
+        )
+    )
+    repository.delete_excluded_servers.assert_not_called()

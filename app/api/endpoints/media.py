@@ -28,6 +28,7 @@ from app.api.response import (
 )
 from app.application.classification.runtime import ClassificationRuntime
 from app.application.configuration import get_api_runtime_config_snapshot
+from app.application.mediaserver import get_enabled_external_mediaservers
 from app.application.module import get_module_manager
 from app.application.server.lookup import (
     MediaMappingLookupBusy,
@@ -142,6 +143,7 @@ async def media_status(
         cached_mappings=port.cached_mappings if port is not None else None,
         include_library=is_web_operation_allowed(current_user, "library.browse"),
         local_candidates=lambda ids, titles: member_candidates(member_token(current_user), ids, titles),
+        enabled_servers=get_enabled_external_mediaservers(),
     )
 
 
