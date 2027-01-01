@@ -13,6 +13,7 @@ from starlette.exceptions import HTTPException
 from starlette.types import ExceptionHandler
 
 from app.adapters.observability.otel import build_observation_port
+from app.adapters.web.clientctx import ClientContextMiddleware
 from app.adapters.web.correlation import CorrelationIdMiddleware
 from app.adapters.web.docs import install_api_docs_routes
 from app.adapters.web.health import install_health_routes
@@ -247,6 +248,7 @@ def create_app() -> FastAPI:
         ],
     )
     _app.add_middleware(CorrelationIdMiddleware)
+    _app.add_middleware(ClientContextMiddleware)
     _app.add_middleware(HttpMetricsMiddleware)
 
     @_app.middleware("http")

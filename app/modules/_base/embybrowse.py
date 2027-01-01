@@ -21,6 +21,7 @@ from app.application.mediaserver import (
 )
 from app.application.playback import sanitize_client_header_value
 from app.modules._base.mediaserver import emby_bound_user_id, emby_latest_watch_state, iter_emby_items
+from app.runtime.clientctx import get_client_identity, get_client_ip
 from app.runtime.log import logger
 from app.schemas.mediaserver import (
     MediaServerBrowseIndexQuery,
@@ -147,6 +148,9 @@ def emby_build_auth_headers(
     """
     构造 Emby 与 Jellyfin 标准客户端认证头，用于声明设备身份与绑定用户会话。
 
+    未显式传入设备身份时，使用当前请求上下文里客户端声明的设备身份（x-mp-* 请求头），
+    使代客户端发起的浏览、详情等请求也带上真实设备标识而不是固定默认值。
+
     :param token: 用户级访问令牌或服务端令牌
     :param client_id: 客户端稳定匿名设备标识
     :param device_name: 客户端设备展示名
@@ -154,9 +158,13 @@ def emby_build_auth_headers(
     :param server_type: 媒体服务器类型标识
     :return: 包含标准 `Authorization`（及 Emby 兼容 `X-Emby-Authorization`）的请求头字典
     """
-    safe_device = sanitize_client_header_value(device_name, "MoviePilot")
-    safe_device_id = sanitize_client_header_value(client_id, "moviepilot-client")
-    safe_version = sanitize_client_header_value(app_version, "2.0.3", max_len=32)
+    identity = get_client_identity()
+    effective_client_id = client_id or (identity.client_id if identity else None)
+    effective_device = device_name or (identity.device_name if identity else None)
+    effective_version = app_version or (identity.app_version if identity else None)
+    safe_device = sanitize_client_header_value(effective_device, "MoviePilot")
+    safe_device_id = sanitize_client_header_value(effective_client_id, "moviepilot-client")
+    safe_version = sanitize_client_header_value(effective_version, "2.0.3", max_len=32)
     safe_token = sanitize_client_header_value(token, "", max_len=512)
     header_value = (
         f'MediaBrowser Client="MoviePilot", '
@@ -168,6 +176,11 @@ def emby_build_auth_headers(
     headers = {"Authorization": header_value}
     if server_type != "jellyfin":
         headers["X-Emby-Authorization"] = header_value
+    # 上游媒体服务器（或其前面的反向代理）需要 X-Forwarded-For 才能得知真实客户端来源 IP，
+    # 否则会话与播放统计里只能看到 MoviePilot 后端自身的地址。
+    client_ip = get_client_ip()
+    if client_ip:
+        headers["X-Forwarded-For"] = client_ip
     return headers
 
 
