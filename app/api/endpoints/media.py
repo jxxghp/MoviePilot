@@ -14,6 +14,7 @@ from app.api.context import get_classification_runtime
 from app.api.dependencies.auth import (
     get_current_active_user,
     get_current_active_user_async,
+    is_web_operation_allowed,
     require_operation_token,
     require_web_operation,
 )
@@ -139,6 +140,7 @@ async def media_status(
         username=None if current_user.is_superuser else current_user.name,
         owner_identity=None if current_user.is_superuser else getattr(current_user, "notification_identity", None),
         cached_mappings=port.cached_mappings if port is not None else None,
+        include_library=is_web_operation_allowed(current_user, "library.browse"),
         local_candidates=lambda ids, titles: member_candidates(member_token(current_user), ids, titles),
     )
 

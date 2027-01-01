@@ -53,8 +53,8 @@ def playback_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(mediaserver, "_configured_stream_hosts", lambda *_args, **_kwargs: {"media.test"})
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
-    app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=17)
-    app.dependency_overrides[mediaserver.verify_media_stream_token] = lambda: TokenPayload(sub=17)
+    app.dependency_overrides[mediaserver.require_library] = lambda: TokenPayload(sub=17)
+    app.dependency_overrides[mediaserver.require_library_stream] = lambda: TokenPayload(sub=17)
     with TestClient(app) as client:
         yield client, chain, path
 
@@ -383,9 +383,9 @@ def test_web_hls_binds_original_and_proxies_only_requested_segment(playback_clie
     assert skip and state.media_source_id == "cut"
     assert client.get(segment.replace("cut", "first")).status_code == 403
     assert client.get(segment.replace("viewer-session", "expired")).status_code == 403
-    client.app.dependency_overrides[mediaserver.verify_media_stream_token] = lambda: TokenPayload(sub=99)
+    client.app.dependency_overrides[mediaserver.require_library_stream] = lambda: TokenPayload(sub=99)
     assert client.get(segment).status_code == 403
-    client.app.dependency_overrides[mediaserver.verify_media_stream_token] = lambda: TokenPayload(sub=17)
+    client.app.dependency_overrides[mediaserver.require_library_stream] = lambda: TokenPayload(sub=17)
     upstream.get_stream.assert_not_called()
 
     def convert(_job, command, _directory, timeout):

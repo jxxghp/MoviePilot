@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from app.adapters.system import locallibrary as files
+from app.adapters.web.security import access
 from app.api.dependencies.auth import get_auth_service
 from app.api.endpoints import mediaserver
 from app.application import localrefresh, localwatch, service
@@ -94,8 +95,9 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr("app.api.dependencies.locallibrary.MediaServerChain", lambda: chain)
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
-    for dependency in (mediaserver.verify_resource_token, mediaserver.verify_media_stream_token, mediaserver.verify_token):
+    for dependency in (mediaserver.require_library_image, mediaserver.require_library_stream, mediaserver.require_library):
         app.dependency_overrides[dependency] = lambda: user
+    app.dependency_overrides[access.verify_token] = lambda: user
     app.dependency_overrides[mediaserver.get_optional_mediaserver_favorite_service] = lambda: None
     with TestClient(app, base_url="http://testserver/api/v1/mediaserver/") as client:
         yield SimpleNamespace(user=user, root=root, client=client, config=directory, history=config, records=store,
@@ -111,7 +113,7 @@ def test_latest_shows_local_year_and_overview(home):
 
     :param home: 具有本地媒体库访问权的成员及临时媒体目录
     """
-    member = SimpleNamespace(is_active=True, is_superuser=False, permissions={"discovery": True})
+    member = SimpleNamespace(is_active=True, is_superuser=False, permissions={"library": True})
     home.client.app.dependency_overrides[get_auth_service] = lambda: SimpleNamespace(get_user_by_id=lambda _: member)
     (home.root / "tvshow.nfo").write_text(
         "<tvshow><title>剧集</title><premiered>2021-03-02</premiered><plot>整剧简介</plot></tvshow>"
@@ -1097,3 +1099,26 @@ def test_controlled_local_playback(home, monkeypatch):
     result = client.post(f'playback/{info["play_session_id"]}', json=command).json()["data"]
     assert result["state"] == "stopped"
     assert result["reason"] == "此媒体的分库授权已失效"
+
+
+def test_library_revocation_blocks_existing_media_credentials(home):
+    """
+    同一令牌下撤销权限后，浏览、原生流、资源 Cookie 及最近入库都必须立即拒绝新请求。
+
+    :param home: 含本地库及有效账号的 HTTP 夹具
+    """
+    overrides = home.client.app.dependency_overrides
+    overrides[mediaserver.get_mediaserver_query_service] = lambda: None
+    for dependency in (mediaserver.require_library, mediaserver.require_library_image, mediaserver.require_library_stream):
+        del overrides[dependency]
+    for dependency in (access.verify_token, access.verify_resource_token, access.verify_media_stream_token):
+        overrides[dependency] = lambda: home.user
+    member = SimpleNamespace(is_active=True, is_superuser=False, permissions={"library": True})
+    overrides[get_auth_service] = lambda: SimpleNamespace(get_user_by_id=lambda _: member)
+    assert home.client.get("library", params={"server": library.SERVER}).status_code == 200
+    member.permissions = {"discovery": True, "subscribe": True, "admin": True, "library": False}
+    for path in ("library", "latest", "stream", "stream-info", "chapter-image", "play/123", "exists", "clients"):
+        assert home.client.get(path).status_code == 403, path
+    assert home.client.head("stream").status_code == 403
+    member.is_superuser = True
+    assert home.client.get("library", params={"server": library.SERVER}).status_code == 200

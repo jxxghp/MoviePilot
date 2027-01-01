@@ -9,7 +9,7 @@ from fastapi import Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app.adapters.web.security.access import verify_resource_token, verify_token
+from app.adapters.web.security.access import verify_media_stream_token, verify_resource_token, verify_token
 from app.api.context import get_async_session, get_host_runtime, get_sync_session
 from app.application.security.auth import (
     AuthConfigRepository,
@@ -303,17 +303,18 @@ def require_web_operation_async(operation_id: str) -> Callable[..., Any]:
     return check
 
 
-def require_operation_token(*operation_ids: str, resource: bool = False) -> Callable[..., _SchemaTokenPayload]:
+def require_operation_token(*operation_ids: str, resource: bool = False, stream: bool = False) -> Callable[..., _SchemaTokenPayload]:
     """
-    校验操作权限并保留令牌中的身份归属，流式请求只接受资源 Cookie。
+    校验操作权限并保留令牌中的身份归属，媒体流沿用专用的双凭据校验。
 
     :param operation_ids: 当前固定路由允许的受控操作；同一路由承载多个操作时任一满足即可
     :param resource: 是否使用资源令牌而非普通访问令牌
+    :param stream: 是否按媒体流规则验证 Bearer 或资源 Cookie
     :return: 使用独立短会话读取实时权限的依赖，避免搜索流长期占用数据库连接
     """
     if not operation_ids:
         raise ValueError("至少需要一个受控操作")
-    verify = verify_resource_token if resource else verify_token
+    verify = verify_media_stream_token if stream else verify_resource_token if resource else verify_token
 
     def check(
         token: _SchemaTokenPayload = Depends(verify),

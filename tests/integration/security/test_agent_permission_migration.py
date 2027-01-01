@@ -185,3 +185,27 @@ def test_migration_grants_legacy_access_and_preserves_explicit_revocation():
         ).scalar_one() == ["search", "schedule"]
         rerun = connection.execute(sa.select(configs.c.value).where(configs.c.key == "ChannelSettings")).scalar_one()
         assert rerun["interactions"]["open-old"]["allow_public_agent"] is False
+
+
+def test_library_migration_preserves_explicit_choice_and_new_accounts():
+    """
+    旧账号补齐媒体库权限，显式关闭、渠道身份和迁移后创建的账号不受影响。
+    """
+    path = _MIGRATION.with_name("e38ac4b624d1_library_permission.py")
+    spec = importlib.util.spec_from_file_location("library_permission", path)
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    with sa.create_engine("sqlite://").begin() as connection:
+        users, *_ = _schema(connection, sa.MetaData())
+        connection.execute(users.insert(), [
+            {"id": 1, "permissions": None, "account_type": "local"},
+            {"id": 2, "permissions": {"agent": False}, "account_type": "local"},
+            {"id": 3, "permissions": {"library": False}, "account_type": "local"},
+            {"id": 4, "permissions": {}, "account_type": "channel"},
+        ])
+        _run_upgrade(connection, migration)
+        connection.execute(users.insert().values(id=5, permissions={}, account_type="local"))
+        _run_upgrade(connection, migration)
+        assert connection.scalars(sa.select(users.c.permissions).order_by(users.c.id)).all() == [
+            {"library": True}, {"agent": False, "library": True}, {"library": False}, {}, {},
+        ]

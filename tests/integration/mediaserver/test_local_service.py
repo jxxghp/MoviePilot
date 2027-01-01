@@ -524,7 +524,7 @@ async def test_discovery_and_play_links_follow_membership(standalone: SimpleName
     external = SimpleNamespace(async_card_items=AsyncMock(return_value=[]), find_item=AsyncMock(return_value=None))
     status = MediaStatusService(external, SimpleNamespace(async_card_subscriptions=AsyncMock(return_value=[])))
     user = TokenPayload(sub=7, username="alice")
-    actor = SimpleNamespace(id=7, name="alice", is_superuser=False)
+    actor = SimpleNamespace(id=7, name="alice", is_superuser=False, permissions={"library": True})
     queries = [MediaStatusQuery(media_source=MediaSource.TMDB, media_id=key, mtype=kind, season=season)
                for key, kind, season in (("91", MediaType.MOVIE, None), ("92", MediaType.TV, 1), ("92", MediaType.TV, 2))]
     queries.extend(MediaStatusQuery(media_source=MediaSource.TMDB, media_id=str(200 + index), mtype=MediaType.MOVIE)
@@ -1576,7 +1576,7 @@ def _verify_local_resume(state: SimpleNamespace, user: TokenPayload, work: str, 
     monkeypatch.setattr(routes, "MediaServerChain", lambda: state.chain)
     app = FastAPI()
     app.include_router(routes.router, prefix="/api/v1/mediaserver")
-    for dependency in (routes.verify_token, routes.verify_resource_token, routes.verify_media_stream_token):
+    for dependency in (routes.require_library, routes.require_library_image, routes.require_library_stream):
         app.dependency_overrides[dependency] = lambda: user
     app.dependency_overrides[routes.get_optional_mediaserver_favorite_service] = lambda: None
     base = "http://testserver/api/v1/mediaserver/"
@@ -1645,7 +1645,7 @@ def test_independent_delivery_to_resume(standalone: SimpleNamespace, monkeypatch
     monkeypatch.setattr(locallibrary, "MediaServerChain", lambda: state.chain)
     monkeypatch.setattr(discovery, "get_media_mapping_port", lambda: None)
     monkeypatch.setattr("app.workflow.actions.add_download.DownloadChain", lambda: chains.download)
-    actor = SimpleNamespace(id=user.sub, name=user.username, is_superuser=False)
+    actor = SimpleNamespace(id=user.sub, name=user.username, is_superuser=False, permissions={"library": True})
     season = 1 if tv else None
     query = MediaStatusQuery(media_source=info.media_source, media_id=info.media_id, title=info.title,
                              year=info.year, mtype=info.type, season=season)
@@ -2649,7 +2649,7 @@ def test_u115_uses_signing_agent_for_local_index_and_playback(stored_library: Si
     monkeypatch.setattr(locallibrary, "MediaServerChain", lambda: state.chain)
     monkeypatch.setattr(routes, "MediaServerChain", lambda: state.chain)
     app.include_router(routes.router, prefix="/api/v1/mediaserver")
-    for dependency in (routes.verify_token, routes.verify_resource_token, routes.verify_media_stream_token):
+    for dependency in (routes.require_library, routes.require_library_image, routes.require_library_stream):
         app.dependency_overrides[dependency] = lambda: user
     with TestClient(app, base_url="http://testserver/api/v1/mediaserver/") as client:
         manifest = client.get("stream-info", params={"server": library.SERVER, "itemid": film.item_id}).json()["data"]
@@ -2725,7 +2725,7 @@ def test_storage_library_index_and_playback(stored_library: SimpleNamespace, mon
     monkeypatch.setattr(locallibrary, "MediaServerChain", lambda: state.chain)
     monkeypatch.setattr(routes, "MediaServerChain", lambda: state.chain)
     app.include_router(routes.router, prefix="/api/v1/mediaserver")
-    for dependency in (routes.verify_token, routes.verify_resource_token, routes.verify_media_stream_token):
+    for dependency in (routes.require_library, routes.require_library_image, routes.require_library_stream):
         app.dependency_overrides[dependency] = lambda: user
     app.dependency_overrides[routes.get_optional_mediaserver_favorite_service] = lambda: None
     with TestClient(app, base_url="http://testserver/api/v1/mediaserver/") as client:
@@ -2961,7 +2961,7 @@ def test_smb_compatibility_playback(stored_library: SimpleNamespace, monkeypatch
     monkeypatch.setattr(routes, "MediaServerChain", lambda: state.chain)
     app = FastAPI()
     app.include_router(routes.router, prefix="/api/v1/mediaserver")
-    for dependency in (routes.verify_token, routes.verify_media_stream_token):
+    for dependency in (routes.require_library, routes.require_library_stream):
         app.dependency_overrides[dependency] = lambda: user
     app.dependency_overrides[routes.get_optional_mediaserver_favorite_service] = lambda: None
 

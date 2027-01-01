@@ -644,7 +644,6 @@ async def test_disabled_music_api_rejects_requests_before_business_execution(mon
 
     app = FastAPI()
     app.include_router(endpoint.router, prefix="/music")
-    app.dependency_overrides[endpoint.verify_token] = lambda: Mock()
     chain = Mock(side_effect=AssertionError("音乐关闭时不能进入业务链"))
     monkeypatch.setattr(endpoint, "MediaChain", chain)
     monkeypatch.setattr(settings, "MUSIC_ENABLE", False)

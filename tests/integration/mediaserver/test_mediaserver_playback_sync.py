@@ -14,7 +14,6 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.adapters import mediastream
-from app.adapters.web.security.access import verify_token as api_verify_token
 from app.api.endpoints import mediaserver as mediaserver_endpoint
 from app.application import playback as playback_app
 from app.chain.mediaserver import MediaServerChain
@@ -532,7 +531,7 @@ def test_stream_item_content_forwards_client_user_agent_through_302_gateway(
 
     app = FastAPI()
     app.include_router(mediaserver_endpoint.router, prefix="/api/v1/mediaserver")
-    app.dependency_overrides[mediaserver_endpoint.verify_media_stream_token] = lambda: TokenPayload(
+    app.dependency_overrides[mediaserver_endpoint.require_library_stream] = lambda: TokenPayload(
         sub=1, username="alice"
     )
 
@@ -675,7 +674,7 @@ def test_failed_stop_progress_is_sent_again(
 
     app = FastAPI()
     app.include_router(mediaserver_endpoint.router, prefix="/api/v1/mediaserver")
-    app.dependency_overrides[api_verify_token] = lambda: TokenPayload(sub=7, username="alice")
+    app.dependency_overrides[mediaserver_endpoint.require_library] = lambda: TokenPayload(sub=7, username="alice")
     path = "/api/v1/mediaserver/progress"
     payload = {
         "server": "播放服务器",
@@ -756,7 +755,7 @@ def test_account_binding_endpoints_and_auxiliary_auth_capture(
 
     app = FastAPI()
     app.include_router(mediaserver_endpoint.router, prefix="/api/v1/mediaserver")
-    app.dependency_overrides[api_verify_token] = lambda: TokenPayload(sub=7, username="alice")
+    app.dependency_overrides[mediaserver_endpoint.require_library] = lambda: TokenPayload(sub=7, username="alice")
 
     with TestClient(app) as client:
         # 1. 初始状态：Emby 为 userdata/unbound，Plex 为 session/unbound，Navidrome 为 scrobble/builtin

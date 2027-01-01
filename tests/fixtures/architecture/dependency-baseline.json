@@ -1005,8 +1005,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 12153,
-  "edge_sha256": "d945524f80ff33b457a7a4ecf7e45237bd8c12675481aafe92ea7aa578dd6dcb",
+  "edge_count": 12146,
+  "edge_sha256": "f1e5d1eca014c2669b3ba41fdb6e7cfcabd340576c77b6492c463374532569ee",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -3227,9 +3227,6 @@
     "app.api.endpoints.mediaserver -> app.adapters.system",
     "app.api.endpoints.mediaserver -> app.adapters.system.locallibrary",
     "app.api.endpoints.mediaserver -> app.adapters.system.mediainput",
-    "app.api.endpoints.mediaserver -> app.adapters.web",
-    "app.api.endpoints.mediaserver -> app.adapters.web.security",
-    "app.api.endpoints.mediaserver -> app.adapters.web.security.access",
     "app.api.endpoints.mediaserver -> app.api",
     "app.api.endpoints.mediaserver -> app.api.dependencies",
     "app.api.endpoints.mediaserver -> app.api.dependencies.auth",
@@ -3349,10 +3346,6 @@
     "app.api.endpoints.module -> app.schemas.response",
     "app.api.endpoints.module -> app.schemas.system",
     "app.api.endpoints.module -> app.schemas.token",
-    "app.api.endpoints.music -> app.adapters",
-    "app.api.endpoints.music -> app.adapters.web",
-    "app.api.endpoints.music -> app.adapters.web.security",
-    "app.api.endpoints.music -> app.adapters.web.security.access",
     "app.api.endpoints.music -> app.api",
     "app.api.endpoints.music -> app.api.dependencies",
     "app.api.endpoints.music -> app.api.dependencies.auth",

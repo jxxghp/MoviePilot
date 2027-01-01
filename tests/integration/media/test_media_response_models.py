@@ -438,7 +438,7 @@ async def test_media_exists_response_carries_item_server(server, expected_item) 
     service.find_item = AsyncMock(return_value=MediaServerItemRef(server=server, item_id="100"))
     app = FastAPI()
     app.dependency_overrides[mediaserver_endpoint.get_mediaserver_query_service] = lambda: service
-    _allow_active_viewer(app)
+    _allow_active_viewer(app, {"library": True})
     app.include_router(mediaserver_endpoint.router, prefix="/api/v1/mediaserver")
 
     async with AsyncClient(

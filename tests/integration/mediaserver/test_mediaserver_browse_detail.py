@@ -153,7 +153,7 @@ def test_browse_index_route_uses_current_binding(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(mediaserver, "get_user_mediaserver_credential", mock_cred)
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
-    app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=3, username="local-viewer")
+    app.dependency_overrides[mediaserver.require_library] = lambda: TokenPayload(sub=3, username="local-viewer")
     with TestClient(app) as client:
         resp = client.get("/api/v1/mediaserver/browse/index", params={
             "server": "Home", "library_id": "collections", "item_type": "BoxSet", "refresh": "true",
@@ -986,7 +986,7 @@ def test_mediaserver_browse_detail_and_server_subtitle_endpoints(monkeypatch: py
 
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
-    app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=1, username="admin")
+    app.dependency_overrides[mediaserver.require_library] = lambda: TokenPayload(sub=1, username="admin")
 
     with TestClient(app) as client:
         browse = client.get("/api/v1/mediaserver/browse", params={"server": "Emby"}).json()["data"]
@@ -1306,7 +1306,7 @@ def test_mediaserver_browse_endpoints_error_and_subtitle_branches(monkeypatch: p
     """
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/mediaserver")
-    app.dependency_overrides[mediaserver.verify_token] = lambda: SimpleNamespace(sub="1", username="alice")
+    app.dependency_overrides[mediaserver.require_library] = lambda: SimpleNamespace(sub="1", username="alice")
     client = TestClient(app)
 
     monkeypatch.setattr(MediaServerChain, "browse_items", lambda self, **kwargs: None)
@@ -1495,7 +1495,7 @@ def test_played_endpoint_requires_current_binding_and_confirmed_write(monkeypatc
     """
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/mediaserver")
-    app.dependency_overrides[mediaserver.verify_token] = lambda: SimpleNamespace(username="local-user")
+    app.dependency_overrides[mediaserver.require_library] = lambda: SimpleNamespace(username="local-user")
     binding = SimpleNamespace(token="bound-token", remote_username="remote-user") if bound else None
     lookup = Mock(return_value=binding)
     setter = Mock(return_value=confirmed)
@@ -1819,7 +1819,7 @@ def test_delete_endpoint_auth_status_and_favorite_cleanup(
     """
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/mediaserver")
-    app.dependency_overrides[mediaserver.verify_token] = lambda: SimpleNamespace(
+    app.dependency_overrides[mediaserver.require_library] = lambda: SimpleNamespace(
         sub=1, username="alice", super_user=super_user
     )
     fav_service = Mock()

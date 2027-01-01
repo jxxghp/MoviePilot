@@ -6,7 +6,6 @@ from typing import Annotated, Any, Optional, Union
 
 from fastapi import Depends, HTTPException, Query
 
-from app.adapters.web.security.access import verify_token
 from app.api.dependencies.auth import (
     get_current_active_superuser_async,
     require_operation_token,
@@ -357,7 +356,7 @@ async def music_artist_albums(
 )
 def music_library_status(
     request: _SchemaMusicLibraryStatusRequest,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("library.browse")),
 ) -> list[_SchemaMusicLibraryStatus]:
     """
     按稳定音乐身份批量判断专辑是否已入库。

@@ -178,17 +178,37 @@ def test_rule_group_mutation_routes_accept_slashes_in_group_names():
     assert routes[(rule_endpoint.delete_rule_group, frozenset({"DELETE"}))] == "/groups/{name:path}"
 
 
+@pytest.mark.parametrize(("endpoint", "category", "feature"), [
+    (dashboard_endpoint.statistic, "library", None),
+    (dashboard_endpoint.transfer, "manage", "manage.history"),
+    (dashboard_endpoint.downloader, "manage", "manage.downloading"),
+])
+def test_dashboard_member_permissions(endpoint, category, feature):
+    """
+    成员统计分别跟随媒体库、整理历史和下载权限，不能跨分类查看。
+    """
+    check = _dependency_of(endpoint, "_")
+    user = SimpleNamespace(is_superuser=False, permissions={"discovery": True})
+    with pytest.raises(HTTPException) as denied:
+        check(user)
+    assert denied.value.status_code == 403
+    user.permissions = {category: True}
+    assert check(user) is user
+    if feature:
+        user.permissions["features"] = {feature: False}
+        with pytest.raises(HTTPException) as revoked:
+            check(user)
+        assert revoked.value.status_code == 403
+
+
 def test_dashboard_endpoints_require_superuser():
     """
-    仪表板页面相关接口必须只允许管理员访问。
+    系统遥测、存储与后台服务仍只允许管理员访问。
     """
-    assert _dependency_of(dashboard_endpoint.statistic, "_") is get_current_active_superuser
     assert _dependency_of(dashboard_endpoint.storage, "_") is get_current_active_superuser
     assert _dependency_of(dashboard_endpoint.processes, "_") is get_current_active_superuser
     assert _dependency_of(dashboard_endpoint.system_info, "_") is get_current_active_superuser
-    assert _dependency_of(dashboard_endpoint.downloader, "_") is get_current_active_superuser
     assert _dependency_of(dashboard_endpoint.schedule, "_") is get_current_active_superuser
-    assert _dependency_of(dashboard_endpoint.transfer, "_") is get_current_active_superuser
     assert _dependency_of(dashboard_endpoint.cpu, "_") is get_current_active_superuser
     assert _dependency_of(dashboard_endpoint.memory, "_") is get_current_active_superuser
     assert _dependency_of(dashboard_endpoint.network, "_") is get_current_active_superuser

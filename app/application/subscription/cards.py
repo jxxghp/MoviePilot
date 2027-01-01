@@ -313,6 +313,7 @@ class MediaStatusService:
     async def query(
         self, items: list[MediaStatusQuery], *, username: Optional[str], owner_identity: Optional[str],
         cached_mappings: Optional[Callable[[set[_Identity]], tuple[MediaMapping, ...]]],
+        include_library: bool = True,
         local_candidates: Optional[Callable[[set[str], set[str]], Awaitable[list[LibraryCandidate]]]] = None,
     ) -> list[MediaStatusResult]:
         """
@@ -322,6 +323,7 @@ class MediaStatusService:
         :param username: 非管理员用户名，管理员传 None
         :param owner_identity: 非管理员的稳定账号身份
         :param cached_mappings: 本机关系快照读取器，未装配时跳过跨源确认
+        :param include_library: 当前账号是否可查询媒体库，关闭时只处理订阅状态
         :param local_candidates: 仅返回当前已认证账号可见的本地条目，省略时不查询本地目录
         :return: 与输入等长且顺序相同的轻量状态
         """
@@ -342,8 +344,8 @@ class MediaStatusService:
         seasons = any(item.season is not None for item in library_items) or any(
             target and target.season is not None for target in targets.values()
         )
-        candidates = await self._library.async_card_items(ids, titles, seasons) if ids or titles else []
-        if local_candidates and (ids or titles):
+        candidates = await self._library.async_card_items(ids, titles, seasons) if include_library and (ids or titles) else []
+        if include_library and local_candidates and (ids or titles):
             candidates = [*candidates, *await local_candidates(ids, titles)]
         library = _Candidates(candidates)
         ids = {item.media_id for item in unique.values() if item.media_id}

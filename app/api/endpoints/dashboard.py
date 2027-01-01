@@ -9,7 +9,7 @@ from fastapi import Depends
 from app.adapters.system.host import SystemUtils
 from app.adapters.web.security.access import verify_apitoken
 from app.api.context import get_api_runtime_config, resolve_api_runtime_config
-from app.api.dependencies.auth import get_current_active_superuser
+from app.api.dependencies.auth import get_current_active_superuser, require_web_operation
 from app.api.dependencies.dashboard import sample_downloader
 from app.api.dependencies.history import get_dashboard_query_service
 from app.api.dependencies.locallibrary import member_token
@@ -63,14 +63,14 @@ def _build_downloader(
 def statistic(
     name: Optional[str] = None,
     service: DashboardQueryService = Depends(get_dashboard_query_service),
-    _: Any = Depends(get_current_active_superuser),
+    _: Any = Depends(require_web_operation("library.browse")),
 ) -> Any:
     """
     绑定当前请求的成员视图，使内置目录与外部媒体服务共同参与统计。
 
     :param name: 指定的媒体服务名，省略时汇总所有来源
     :param service: 仪表板统计服务
-    :param _: 已通过管理权限检查的主体
+    :param _: 已通过媒体库权限检查的主体
     :return: 可见媒体数量及本月整理量
     """
     with media_library_scope(member=member_token(_) if getattr(_, "id", None) else None):
@@ -133,7 +133,7 @@ def system_info(_: Any = Depends(get_current_active_superuser)) -> Any:
 def downloader(
     name: Optional[str] = None,
     runtime_config: ApiRuntimeConfig = Depends(get_api_runtime_config),
-    _: Any = Depends(get_current_active_superuser),
+    _: Any = Depends(require_web_operation("download.manage")),
 ) -> Any:
     """
     查询下载器信息
@@ -225,7 +225,7 @@ async def schedule_progress2(
 async def transfer(
     days: Optional[int] = 7,
     service: DashboardQueryService = Depends(get_dashboard_query_service),
-    _: Any = Depends(get_current_active_superuser),
+    _: Any = Depends(require_web_operation("transfer.history")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:

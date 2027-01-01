@@ -1160,7 +1160,7 @@ def ruletest(
     response_model=_SchemaResponse[list[_SchemaNetTestTarget]],
 )
 async def nettest_targets(
-    _: _SchemaTokenPayload = Depends(verify_token), page: CompatiblePageParam = None, count: CompatibleCountParam = None
+    _: ApiPrincipal = Depends(get_current_active_superuser_async), page: CompatiblePageParam = None, count: CompatibleCountParam = None
 ) -> _SchemaResponse[list[dict[str, Any]]]:
     """
     获取网络测试目标。
@@ -1192,7 +1192,7 @@ async def nettest(
     target_id: Optional[str] = None,
     url: Optional[str] = None,
     include: Optional[str] = None,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: ApiPrincipal = Depends(get_current_active_superuser_async),
 ) -> _SchemaResponse[dict[str, Any]]:
     """
     测试内置目标的网络连通性。

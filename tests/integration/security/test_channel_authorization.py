@@ -169,9 +169,9 @@ def test_library_exists_requires_explicit_scope_but_channel_admin_needs_no_web_b
 @pytest.mark.parametrize(
     ("permissions", "allowed"),
     [
-        ({"discovery": True}, True),
+        ({"discovery": True}, False),
         ({"search": True, "features": {"search.resource": False}}, False),
-        ({"library": True}, False),
+        ({"library": True}, True),
     ],
 )
 def test_bound_library_scope_respects_web_operation(channel_authorization, db, permissions, allowed):

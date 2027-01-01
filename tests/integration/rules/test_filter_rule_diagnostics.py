@@ -85,7 +85,7 @@ def rule_test_api(
     app = FastAPI()
     app.include_router(system.router, prefix="/api/v1/system")
     app.dependency_overrides[auth_dependencies.get_current_active_user] = lambda: SimpleNamespace(
-        is_active=True, is_superuser=False, permissions={"search": True},
+        is_active=True, is_superuser=True, permissions={},
     )
     with TestClient(app) as client:
         client.params = {"title": "The.Film.2026.1080p.WEB-DL", "subtitle": "简中", "rulegroup_name": group.name}

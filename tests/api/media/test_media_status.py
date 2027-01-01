@@ -40,7 +40,7 @@ async def _read(items, actor=None):
     """
     async with async_session_scope() as session:
         service = MediaStatusService(MediaServerOper(session), SessionSubscriptionRepository(session))
-        return await media.media_status(items, service, actor or SimpleNamespace(name="alice", is_superuser=False))
+        return await media.media_status(items, service, actor or SimpleNamespace(name="alice", is_superuser=False, permissions={"library": True}))
 
 
 @pytest.mark.asyncio
@@ -58,7 +58,7 @@ async def test_batch_status_keeps_owner_modes_identity_and_input_order(db, admin
           for season, user in enumerate(["alice", "alice", "bob", None], 1)],
     )
     items = [MediaStatusQuery(**identity, title="批量剧集", mtype="电视剧", season=season) for season in [3, 1]]
-    result = await _read(items, SimpleNamespace(name="alice", is_superuser=admin))
+    result = await _read(items, SimpleNamespace(name="alice", is_superuser=admin, permissions={"library": True}))
     assert [item.subscribed for item in result] == [admin, True]
     expected = {1: "normal", 2: "best_version_full"}
     if admin:
@@ -67,6 +67,11 @@ async def test_batch_status_keeps_owner_modes_identity_and_input_order(db, admin
     assert result[0].item_id == "local-item"
     assert result[0].server == "Emby-客厅"
     assert set(result[0].model_dump()) == {"item_id", "server", "subscribed", "seasons"}
+
+    # 同一部作品的订阅仍可见，撤销媒体库权限不能再返回服务器或可播放条目标识。
+    restricted = await _read(items, SimpleNamespace(name="alice", is_superuser=False, permissions={"subscribe": True}))
+    assert restricted[1].subscribed
+    assert all(row.item_id is None and row.server is None for row in restricted)
 
 
 @pytest.mark.asyncio
@@ -313,7 +318,7 @@ def test_batch_status_http_bounds_and_identity_validation():
     app = FastAPI()
     app.include_router(media.router, prefix="/media")
     app.dependency_overrides[get_media_status_service] = lambda: MediaStatusService(library, subscriptions)
-    app.dependency_overrides[get_current_active_user_async] = lambda: SimpleNamespace(name="alice", is_superuser=False)
+    app.dependency_overrides[get_current_active_user_async] = lambda: SimpleNamespace(name="alice", is_superuser=False, permissions={"library": True})
     with TestClient(app) as client:
         for payload in [[], [{}] * 51, [{"media_source": "themoviedb"}], [{"media_source": "themoviedb", "media_id": "0"}]]:
             assert client.post("/media/status", json=payload).status_code == 422
@@ -350,7 +355,7 @@ async def test_batch_status_reads_two_local_sets(count, mapping_port):
             repository = SessionSubscriptionRepository(session)
             result = await media.media_status(
                 items, MediaStatusService(MediaServerOper(session), repository),
-                SimpleNamespace(name="alice", is_superuser=False),
+                SimpleNamespace(name="alice", is_superuser=False, permissions={"library": True}),
             )
         finally:
             event.remove(engine, "before_cursor_execute", capture)
@@ -442,7 +447,7 @@ async def test_cold_status_never_converts_and_warm_status_respects_groups_and_se
         history=SimpleNamespace(media_server_repository=MediaServerOper),
         subscription=SimpleNamespace(repository=SessionSubscriptionRepository),
     )
-    actor = SimpleNamespace(name="alice", is_superuser=False)
+    actor = SimpleNamespace(name="alice", is_superuser=False, permissions={"library": True})
     async with async_session_scope() as session:
         service = get_media_status_service(session, runtime)
         cold = await media.media_status(items, service, actor)
