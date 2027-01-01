@@ -3,13 +3,16 @@ TMDB 媒体识别模块、标准媒体投影与辅助信息查询入口。
 """
 
 import re
+from copy import copy
 from dataclasses import dataclass
 from enum import Enum, auto
+from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple, Union, cast
 
 import cn2an
 
 from app.adapters.network.http import RequestUtils
+from app.domain.artwork import preferred_artwork_candidates
 from app.domain.classification.evaluator import read_fact
 from app.domain.classification.facts import build_classification_facts
 from app.domain.context import MediaInfo
@@ -1512,7 +1515,13 @@ class TheMovieDbModule(MediaAuxiliaryProviderMixin, _ModuleBase):
         return self.scraper.get_metadata_nfo(meta=meta, mediainfo=mediainfo, season=season, episode=episode)
 
     def metadata_img(
-        self, mediainfo: MediaInfo, season: Optional[int] = None, episode: Optional[int] = None
+        self,
+        mediainfo: MediaInfo,
+        season: Optional[int] = None,
+        episode: Optional[int] = None,
+        *,
+        preferred_artwork: tuple[str, ...] = (),
+        artwork_preferences: Optional[dict[str, str | bool]] = None,
     ) -> Optional[_TmdbData]:
         """
         按刮削来源生成 TMDB 图片文件名与地址映射。
@@ -1522,11 +1531,91 @@ class TheMovieDbModule(MediaAuxiliaryProviderMixin, _ModuleBase):
         :param mediainfo: 已识别媒体信息，可能包含自定义刮削来源和剧集组
         :param season: 目标季号，0 表示特别篇，None 在可选入口表示整剧
         :param episode: 目标集号，可选入口非零时表示单集
+        :param preferred_artwork: 必须从 TMDB 自身详情和图片清单取值的主媒体图片类型
+        :param artwork_preferences: 从已有候选中筛选主媒体海报和普通背景图的偏好
         :return: 图片文件名到下载地址的字典；来源不是 TMDB 时返回 None
         """
         if (mediainfo.scrape_source or get_runtime_setting("SCRAP_SOURCE")) != "themoviedb":
             return None
-        return self.scraper.get_metadata_img(mediainfo=mediainfo, season=season, episode=episode)
+        if season is not None or episode is not None:
+            return self.scraper.get_metadata_img(mediainfo=mediainfo, season=season, episode=episode)
+
+        candidates: _TmdbDataList = []
+        if preferred_artwork:
+            mediainfo = self._scraping_image_source(mediainfo, preferred_artwork, candidates)
+        elif artwork_preferences and self._matches_image_detail(mediainfo, mediainfo.tmdb_info):
+            if isinstance(images := mediainfo.tmdb_info.get("images"), dict):
+                candidates.append(images)
+        if not artwork_preferences:
+            return self.scraper.get_metadata_img(mediainfo=mediainfo, season=season, episode=episode)
+        defaults = self.scraper.get_metadata_img(mediainfo=mediainfo, image_candidates=candidates)
+        return self._preferred_main_images(mediainfo, defaults, candidates, artwork_preferences)
+
+    @classmethod
+    def _preferred_main_images(
+        cls, media: MediaInfo, defaults: dict[str, str], candidates: _TmdbDataList, preferences: dict[str, str | bool],
+    ) -> dict[str, str]:
+        """
+        在本次查询已有的 TMDB 图片中择优，每个默认文件最多替换一次。
+
+        :param media: 提供作品原始语言的媒体信息
+        :param defaults: 未筛选时的刮削文件名与地址
+        :param candidates: 作品详情、补图与原语言查询已返回的图片清单
+        :param preferences: 电影和整剧的图片偏好
+        :return: 按选中图片的真实地址后缀生成的清单，无匹配时保留默认值
+        """
+        original = media.original_language if get_runtime_setting("TMDB_SCRAP_ORIGINAL_IMAGE") else None
+        locale = original or get_runtime_setting("TMDB_LOCALE") or LocaleHelper.get_current_locale()
+        result = {}
+        for filename, url in defaults.items():
+            kind = Path(filename).stem
+            if kind in ("poster", "backdrop"):
+                images = [
+                    image for group in candidates for image in group.get(f"{kind}s") or []
+                    if isinstance(image, dict) and isinstance(image.get("file_path"), str) and image["file_path"].strip()
+                ]
+                if original:
+                    images = [image for image in images if image.get("iso_639_1") in (original, None, "")]
+                matches = preferred_artwork_candidates(kind, images, preferences)
+                path = cls._pick_best_tmdb_image(matches, preferred_locale=locale if kind == "poster" else original)
+                if path:
+                    filename = f"{kind}{Path(path).suffix}"
+                    url = get_runtime_setting("TMDB_IMAGE_URL")(path)
+            result[filename] = url
+        return result
+
+    def _scraping_image_source(
+        self, media: MediaInfo, preferred: tuple[str, ...], candidates: _TmdbDataList,
+    ) -> MediaInfo:
+        """
+        为指定类型还原 TMDB 本身的图片，避免将展示阶段补入的 Fanart 图片当成 TMDB 候选。
+
+        :param media: 可能已合并多个来源展示图的媒体信息
+        :param preferred: 当前层级首选 TMDB 的图片类型
+        :param candidates: 汇集本次已取得的图片清单，供后续筛选使用
+        :return: 独立的刮削副本，保留其它类型及原语言刮削所需字段
+        """
+        result = copy(media)
+        detail = media.tmdb_info or {}
+        if not self._matches_image_detail(media, detail):
+            detail = {}
+            if media.tmdb_id and not get_runtime_setting("TMDB_SCRAP_ORIGINAL_IMAGE"):
+                detail = self.scraper.default_tmdb.get_info(media.type, media.tmdb_id) or {}
+        for kind in ("poster", "backdrop", "logo"):
+            if kind in preferred:
+                field = f"{kind}_path"
+                setattr(result, field, get_runtime_setting("TMDB_IMAGE_URL")(detail.get(field)))
+        if isinstance(detail.get("images"), dict) and detail["images"]:
+            candidates.append(detail["images"])
+            self._process_tmdb_images(result, detail["images"])
+        if "logo" in preferred and not result.logo_path and media.tmdb_id:
+            client = self.scraper.default_tmdb
+            fetch = client.get_movie_images if media.type == MediaType.MOVIE else client.get_tv_images
+            images = fetch(media.tmdb_id, original_language=media.original_language)
+            if images:
+                candidates.append(images)
+                self._process_tmdb_images(result, images)
+        return result
 
     def tmdb_discover(
         self,
@@ -1686,14 +1775,28 @@ class TheMovieDbModule(MediaAuxiliaryProviderMixin, _ModuleBase):
         :param mediainfo: 含原始 TMDB 详情的媒体对象，原地补充缺图
         """
         detail = mediainfo.tmdb_info
-        media_type = mediainfo.type
-        if media_type not in (MediaType.MOVIE, MediaType.TV) or not isinstance(detail, dict):
-            return
-        if detail.get("id") != mediainfo.tmdb_id or detail.get("media_type") not in (media_type, media_type.to_agent()):
+        if not cls._matches_image_detail(mediainfo, detail):
             return
         images = detail.get("images")
         if isinstance(images, dict) and images:
             cls._process_tmdb_images(mediainfo, images)
+
+    @staticmethod
+    def _matches_image_detail(media: MediaInfo, detail: _TmdbData) -> bool:
+        """
+        同时校验 TMDB 标识和媒体类型，避免同号电影与电视剧复用对方的图片。
+
+        :param media: 目标媒体身份
+        :param detail: 待复用的作品详情
+        :return: 详情与媒体身份一致时为真
+        """
+        media_type = media.type
+        return (
+            media_type in (MediaType.MOVIE, MediaType.TV)
+            and isinstance(detail, dict)
+            and detail.get("id") == media.tmdb_id
+            and detail.get("media_type") in (media_type, media_type.to_agent())
+        )
 
     @staticmethod
     def _build_image_query(mediainfo: MediaInfo) -> _ImageQuery:

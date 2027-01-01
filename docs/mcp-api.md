@@ -538,6 +538,80 @@ Web 影视精确与标题 SSE 的 `manual_paging=true` 模式在最终 `done` �
 该凭据不适用于普通 REST/MCP，小组件接口也不加入 Agent 工具目录；
 详见[授权、权限与快照协议](widgets.md)。主登录凭据不得交给系统扩展。
 
+### 影视刮削图片
+
+管理员可通过 `config.system.get` 或 `GET /api/v1/system/settings/describe/ScrapingArtwork` 读取配置。
+响应中的 `setting_key` 和 `revision` 标识服务支持此项，首次读取的 `value` 可以为 `null`。
+旧服务可能对未知的 `system/setting/{key}` 返回空值，客户端应通过 `describe` 识别能力。
+REST 响应中 `data.definition.value_schema.properties` 暴露 `names`、`preferences` 和 `season_locations` 能力，首次读取可据此构建文件名多选、图片筛选和季图位置多选。
+
+使用 `config.system.update` 或 `POST /api/v1/system/settings` 保存完整配置。以下示例让电影、整剧和季海报优先取 TMDB，整剧 Logo 优先取 Fanart。
+
+```json
+{
+  "setting_key": "ScrapingArtwork",
+  "operation": "replace",
+  "expected_revision": "<读取返回的 revision>",
+  "value": {
+    "sources": {"movie_poster": "themoviedb", "tv_poster": "themoviedb", "season_poster": "themoviedb", "tv_logo": "fanart"},
+    "names": {
+      "movie_poster": ["poster", "video-poster"],
+      "movie_backdrop": ["source"],
+      "tv_thumb": ["thumb", "landscape"],
+      "season_thumb": ["thumb", "landscape"],
+      "episode_thumb": ["video-thumb"]
+    },
+    "season_locations": {"season_poster": ["season", "root"], "season_banner": ["root"], "season_thumb": ["season"]},
+    "preferences": {"poster_resolution": "high", "backdrop_resolution": "1080p", "textless_backdrop": true}
+  }
+}
+```
+
+- `sources` 支持 `movie_` 和 `tv_` 下的 `poster`、`backdrop`、`logo`，以及 `season_poster`。取值为 `themoviedb` 或 `fanart`，首选模块关闭、当前刮削来源不适用或缺少图片地址时，按可用模块顺序补缺。指定类型按逻辑图片择一，普通背景和 4K 背景分别保留。省略键沿用模块合并顺序，清空 `sources` 可恢复全部来源默认值。
+- `merge_dict` 浅合并顶层字段，变化的 `sources`、`names`、`season_locations` 或 `preferences` 要提交完整子对象。写入使用读取时的 `expected_revision`，成功后采用回执的 `saved_value`、`revision`。HTTP 409 表示配置已变化，应重新读取并合并本次编辑。
+- 跳过、仅补缺、覆盖继续使用 `ScrapingSwitchs`，按来源图片类型判断。统一编辑缩略图策略时同时提交同层级的 `thumb` 和 `landscape`。兼容别名仅用于普通背景和缩略图。Fanart 刮削按 `FANART_LANG` 顺序选图，同语言优先点赞多的图片。选择 TMDB 后可用 `TMDB_LOCALE` 设置语言，`TMDB_SCRAP_ORIGINAL_IMAGE` 控制原语言图片优先。
+
+#### 文件命名
+
+`names` 各项只接收非空数组。服务按选择顺序去重，逐个名称、逐个目录判断补缺，同一地址下载一次。省略键时继续应用 `SCRAP_IMAGE_ALIAS`，前端以“沿用默认设置”表示继承；该界面选项不写入名称数组。`source` 只能单选，按实际选中来源的默认名称写入一份。
+
+| 设置键 | 数组允许的名称 | 支持单选 source |
+| --- | --- | --- |
+| `movie_poster` | `poster`、`folder`、`cover`、`movie`、`video`、`video-poster` | 否 |
+| `movie_backdrop`、`tv_backdrop` | `backdrop`、`fanart` | 是 |
+| `movie_logo`、`tv_logo` | `logo`、`clearlogo` | 是 |
+| `movie_banner` | `banner` | 否 |
+| `movie_thumb`、`tv_thumb` | `thumb`、`landscape` | 是 |
+| `movie_clearart` | `clearart` | 否 |
+| `movie_disc` | `disc`、`cdart` | 是 |
+| `tv_poster`、`season_poster` | `poster`、`folder`、`cover` | 否 |
+| `season_banner` | `banner` | 否 |
+| `season_thumb` | `thumb`、`landscape` | 否 |
+| `season_backdrop` | `backdrop`、`fanart` | 否 |
+| `episode_thumb` | `video`、`video-thumb` | 否 |
+
+电影的背景、标志、横幅、缩略图、透明艺术图和光盘图在数组中还可为表内名称加 `video-` 前缀。例：`Film.2025.mkv` 的 `video` 和 `video-fanart` 对应 `Film.2025` 和 `Film.2025-fanart`，扩展名由实际图片内容决定。初始化电影目录时按同级视频逐个展开，蓝光原盘或无视频目录使用目录名。NFO 和独立的 `background` 图片沿用各自的规则。
+
+#### 季图片保存位置
+
+`season_locations` 可逐项提交 `season_poster`、`season_banner`、`season_thumb`、`season_backdrop`。每项为包含 `season`（季目录）、`root`（剧集根目录）或两者的非空数组，重复值按首次出现顺序去重。停用图片通过 `ScrapingSwitchs` 的跳过策略设置。
+
+内置来源提供季海报、横幅和缩略图。`season_backdrop` 用于插件返回季背景图的扩展场景，图片清单需提供 `backdrop` 或 `fanart` 类型；内置规则表和文件预览展示前三类季图。
+
+- 显式位置覆盖该类型的 `SCRAP_SEASON_IMAGE_TO_ROOT` 默认行为。省略该类型时，季目录照常写入，旧开关开启则为带季前缀的来源图增加根目录副本。开关默认开启。仅写剧集根目录时显式提交 `["root"]`。
+- 两个目录共用 `names`。季目录海报允许 `poster`、`folder`、`cover` 多选，根目录海报固定写一份 `poster`。横幅使用 `banner`，缩略图支持 `thumb`、`landscape` 多选，背景支持 `backdrop`、`fanart` 多选。
+- 根目录统一加 `season01-` 等季前缀，普通季号至少两位，特别篇使用 `season-specials-`。来源未带前缀时，显式根目录位置使用本次刮削季号生成前缀。无法获得根目录时保留已选择的季目录目标。
+- 名称数组只写所选名称。省略名称的类型继续遵循 `SCRAP_IMAGE_ALIAS` 和原图片类型的写入策略。仅补缺逐目录判断，显式名称逐个补缺，已有图片扩展名与大小写差异均可识别。
+- 省略名称时，兼容别名用于季目录的通用文件名，根目录副本保留一份带季前缀的来源名。需要两处均写 `thumb`、`landscape` 等多份文件时，显式提交名称数组。
+
+#### 图片筛选
+
+`preferences` 仅筛选电影和整剧的现有候选，来源顺序由 `sources` 决定。每个来源在已有数据中选择一张，缺少匹配信息时回退到默认选图。筛选过程不会发起额外请求或下载图片探测尺寸。
+
+- `poster_resolution` 默认为 `default`，`high` 优先选宽高已知且像素面积最大的海报。
+- `backdrop_resolution` 默认为 `default`，`1080p` 选择宽高至少为 1920×1080 且未达到 4K 的普通背景图，`4k` 选择至少 3840×2160 的普通背景图。
+- `textless_backdrop` 默认为 `false`。开启后，在首选分辨率的候选中优先选带无文字语言标记的图片，如 TMDB 的 `iso_639_1: null` 或 Fanart 的 `lang: "00"`。分辨率无匹配时，在全部候选中按同一规则查找。缺少语言字段表示未知。
+
 ### 通知文字模板管理
 
 以下 REST 管理入口均要求系统管理员，沿用 `Response` envelope；本次不增加 MCP operation。

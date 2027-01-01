@@ -31,6 +31,7 @@ with stub_modules(
     from app.runtime.events import Event
     from app.schemas.file import FileItem
     from app.schemas.mediaserver import RefreshMediaItem
+    from app.schemas.system import ScrapingArtwork
     from app.schemas.types import (
         EventType,
         MediaSource,
@@ -38,6 +39,7 @@ with stub_modules(
         ScrapingMetadata,
         ScrapingPolicy,
         ScrapingTarget,
+        SystemConfigKey,
     )
 
 
@@ -494,6 +496,419 @@ def test_scrape_nfo_save_failure_skips_refresh(nfo_context, monkeypatch) -> None
             )
 
     submit.assert_not_called()
+
+
+@pytest.mark.parametrize("season", [None, 0, 1])
+def test_image_sources_reload_and_dispatch_once(path_context, monkeypatch, season) -> None:
+    """
+    从系统配置热加载来源后走真实模块分发，每个模块每次仅查询一次，主图与季图独立选择。
+    """
+    from app.modules.fanart import FanartModule
+    from app.modules.themoviedb import TheMovieDbModule
+
+    chain = path_context.media_chain
+    media = MediaInfo(type=MediaType.TV, tmdb_id=42)
+    prefix = {None: "", 0: "season-specials-", 1: "season01-"}[season]
+    fanart = object.__new__(FanartModule)
+    tmdb = object.__new__(TheMovieDbModule)
+    poster = f"{prefix}poster.jpg"
+    banner = f"{prefix}banner.jpg"
+    fanart.metadata_img = MagicMock(return_value={poster: "fanart", banner: "banner"})
+    tmdb.metadata_img = MagicMock(return_value={poster: "tmdb"})
+    monkeypatch.setattr(chain.modulemanager, "get_running_modules", lambda method: [tmdb, fanart])
+    assert chain.metadata_img(media, season) == {poster: "fanart", banner: "banner"}
+    key = "tv_poster" if season is None else "season_poster"
+    stored = {SystemConfigKey.ScrapingArtwork: {"sources": {key: "themoviedb"}}}
+    if season is not None:
+        stored[SystemConfigKey.ScrapingArtwork].update({
+            "names": {"season_poster": ["cover"]}, "season_locations": {"season_poster": ["root"]},
+        })
+    monkeypatch.setattr("app.chain.scraping.get_configured_system_config", lambda: stored)
+    chain.on_config_changed()
+    if season is not None:
+        directory = FileItem(path="/tv/Show/Season", type="dir", storage="local")
+        root = FileItem(path="/tv/Show", type="dir", storage="local")
+        assert chain._get_target_fileitems_and_paths(
+            directory, ScrapingTarget.SEASON, ScrapingMetadata.POSTER, poster, root, names=["cover"],
+        ) == [(root, Path(root.path) / poster)]
+    assert chain.metadata_img(media, season) == {poster: "tmdb", banner: "banner"}
+    assert fanart.metadata_img.call_count == tmdb.metadata_img.call_count == 2
+    tmdb.metadata_img.return_value = {}
+    assert chain.metadata_img(media, season) == {poster: "fanart", banner: "banner"}
+
+
+def test_episode_still_does_not_inherit_season_poster_source(path_context, monkeypatch) -> None:
+    """
+    特别篇单集只获取剧照，季海报来源不影响单集，Fanart 无分集候选时继续分发。
+    """
+    from app.modules.fanart import FanartModule
+    from app.modules.themoviedb import TheMovieDbModule
+
+    chain = path_context.media_chain
+    chain.artwork = ScrapingArtwork(sources={"tv_poster": "themoviedb", "season_poster": "themoviedb"})
+    media = MediaInfo(type=MediaType.TV, tmdb_id=42, scrape_source="themoviedb")
+    fanart = object.__new__(FanartModule)
+    tmdb = object.__new__(TheMovieDbModule)
+    tmdb.scraper = MagicMock()
+    tmdb.scraper.get_metadata_img.return_value = {"episode-thumb.jpg": "still"}
+    monkeypatch.setattr(chain.modulemanager, "get_running_modules", lambda method: [tmdb, fanart])
+
+    assert chain.metadata_img(media, season=0, episode=1) == {"episode-thumb.jpg": "still"}
+    tmdb.scraper.get_metadata_img.assert_called_once_with(mediainfo=media, season=0, episode=1)
+
+
+@pytest.mark.parametrize("original", [False, True])
+def test_tmdb_preference_uses_source_images_not_display_cache(path_context, monkeypatch, original) -> None:
+    """
+    真实分发复用匹配的 TMDB 详情，优先项从原来源取图，原语言图扩展名变化时仍只取一张。
+    """
+    from app.modules.fanart import FanartModule
+    from app.modules.themoviedb import TheMovieDbModule
+    from app.modules.themoviedb.scraper import TmdbScraper
+    from app.runtime.config import settings
+
+    monkeypatch.setattr(settings, "TMDB_SCRAP_ORIGINAL_IMAGE", original)
+    chain = path_context.media_chain
+    chain.artwork = ScrapingArtwork(sources={"movie_poster": "themoviedb", "movie_logo": "themoviedb"})
+    media = MediaInfo(type=MediaType.MOVIE, tmdb_id=42, scrape_source="themoviedb")
+    media.tmdb_info = {
+        "id": 42, "media_type": "movie", "poster_path": "/local.jpg",
+        "images": {"logos": [{"file_path": "/local.svg", "iso_639_1": "zh"}]},
+    }
+    media.poster_path = "https://artwork.invalid/display.jpg"
+    media.logo_path = "https://artwork.invalid/display.png"
+    media.backdrop_path = "https://artwork.invalid/display-wide.jpg"
+    fanart = object.__new__(FanartModule)
+    fanart.metadata_img = lambda mediainfo, season, episode: {
+        "poster.png": "fa-poster", "logo.png": "fa-logo", "banner.jpg": "fa-banner",
+    }
+    tmdb = object.__new__(TheMovieDbModule)
+    tmdb.scraper = TmdbScraper()
+    tmdb.scraper._meta_tmdb = MagicMock()
+    original_client = MagicMock()
+    original_client.get_info.return_value = {"poster_path": "/original.png"}
+    monkeypatch.setattr(tmdb.scraper, "original_tmdb", lambda _media: original_client)
+    monkeypatch.setattr(chain.modulemanager, "get_running_modules", lambda method: [tmdb, fanart])
+
+    images = chain.metadata_img(media)
+    poster = "poster.png" if original else "poster.jpg"
+    assert set(images) == {poster, "logo.svg", "banner.jpg", "backdrop.jpg"}
+    assert images[poster].endswith("/original.png" if original else "/local.jpg")
+    assert images["logo.svg"].endswith("/local.svg")
+    assert images["banner.jpg"] == "fa-banner"
+    assert media.logo_path.endswith("/display.png") and media.poster_path.endswith("/display.jpg")
+    assert not tmdb.scraper._meta_tmdb.mock_calls
+
+
+@pytest.mark.parametrize("target,media_type", [("movie", MediaType.MOVIE), ("tv", MediaType.TV)])
+def test_main_image_preferences_respect_source_without_extra_queries(path_context, monkeypatch, target, media_type) -> None:
+    """
+    真实分发按来源选择现有候选，筛选复用详情和单次 Fanart 查询，独立背景与季图保持原策略。
+    """
+    from app.modules.fanart import FanartModule
+    from app.modules.themoviedb import TheMovieDbModule
+    from app.modules.themoviedb.scraper import TmdbScraper
+    from app.runtime.config import settings
+
+    monkeypatch.setattr(settings, "TMDB_SCRAP_ORIGINAL_IMAGE", False)
+    monkeypatch.setattr(settings, "TMDB_LOCALE", "zh-CN")
+    monkeypatch.setattr(settings, "FANART_ENABLE", True)
+    monkeypatch.setattr(settings, "FANART_LANG", "zh,en")
+    monkeypatch.setattr(settings, "SCRAP_4K_BACKGROUND", True)
+    chain = path_context.media_chain
+    media = MediaInfo(type=media_type, tmdb_id=42, scrape_source="themoviedb")
+    media.poster_path = "https://artwork.invalid/display.jpg"
+    media.backdrop_path = "https://artwork.invalid/display-wide.jpg"
+    media.tmdb_info = {
+        "id": 42, "media_type": target, "poster_path": "/default.jpg", "backdrop_path": "/wide.jpg",
+        "images": {
+            "posters": [
+                {"file_path": "/en.jpg", "width": 2000, "height": 3000, "iso_639_1": "en", "vote_average": 9},
+                {"file_path": "/zh.png", "width": 2000, "height": 3000, "iso_639_1": "zh"},
+                {"file_path": "/small.jpg", "width": 1000, "height": 1500, "iso_639_1": "zh", "vote_average": 10},
+            ],
+            "backdrops": [{"file_path": "/large.jpg", "width": 3840, "height": 2160, "iso_639_1": None}],
+        },
+    }
+    tmdb = object.__new__(TheMovieDbModule)
+    tmdb.scraper = TmdbScraper()
+    tmdb.scraper._meta_tmdb = MagicMock()
+    fanart = object.__new__(FanartModule)
+    wide = [
+        {"url": "https://artwork.invalid/zh.jpg", "lang": "zh", "width": 3840, "height": 2160, "season": 1},
+        {"url": "https://artwork.invalid/clean.jpg", "lang": "00", "width": "3840", "height": "2160", "season": 1},
+    ]
+    request = MagicMock(return_value={
+        "movieposter": [{"url": "https://artwork.invalid/fa.jpg"}], "showbackground": wide,
+        "show4kbackground": wide, "seasonposter": wide,
+    })
+    monkeypatch.setattr(fanart, "_FanartModule__request_fanart", request)
+    monkeypatch.setattr(chain.modulemanager, "get_running_modules", lambda method: [tmdb, fanart])
+    chain.artwork = ScrapingArtwork.model_validate({
+        "sources": {f"{target}_poster": "themoviedb", f"{target}_backdrop": "fanart"},
+        "preferences": {"poster_resolution": "high", "backdrop_resolution": "4k", "textless_backdrop": True},
+    })
+    images = chain.metadata_img(media)
+    assert set(images) == {"poster.png", "fanart.jpg", "background.jpg", "season01-poster.jpg"}
+    assert images["poster.png"].endswith("/zh.png")
+    assert images["fanart.jpg"].endswith("/clean.jpg")
+    assert images["background.jpg"].endswith("/zh.jpg")
+    assert images["season01-poster.jpg"].endswith("/zh.jpg")
+    assert media.poster_path.endswith("/display.jpg")
+    assert not tmdb.scraper._meta_tmdb.mock_calls
+    request.assert_called_once()
+
+
+def test_plugin_image_source_keeps_its_own_result(path_context, monkeypatch) -> None:
+    """
+    自定义媒体来源仍由插件优先提供，不被内置图片偏好覆盖。
+    """
+    chain = path_context.media_chain
+    chain.artwork = ScrapingArtwork(sources={"movie_poster": "themoviedb"})
+    monkeypatch.setattr(MediaSource, "_value2member_map_", MediaSource._value2member_map_.copy())
+    media = MediaInfo(type=MediaType.MOVIE, media_source=MediaSource("plugin_demo"), media_id="1")
+    chain.run_module = MagicMock(return_value={"poster.jpg": "plugin"})
+    assert chain.metadata_img(media) == {"poster.jpg": "plugin"}
+    chain.run_module.assert_called_once_with("metadata_img", mediainfo=media, season=None, episode=None)
+
+
+@pytest.mark.parametrize("aliases", [False, True])
+def test_scrape_image_custom_names_and_backgrounds(image_context, aliases) -> None:
+    """
+    显式名称独立于别名开关，普通背景按目标去重，跳过优先于全局覆盖。
+    """
+    chain = image_context.media_chain
+    chain.runtime_config = replace(chain.runtime_config, scrap_image_alias=aliases, scrap_4k_background=True)
+    chain.scraping_policies = ScrapingConfig({"movie_clearart": "skip"})
+    chain.artwork = ScrapingArtwork(names={
+        "movie_backdrop": ["backdrop"], "movie_logo": ["clearlogo"],
+        "movie_thumb": ["landscape"], "movie_disc": ["cdart"],
+    })
+    chain.metadata_img.return_value = {
+        "fanart.jpg": "fa", "backdrop.png": "tmdb", "background.jpg": "4k", "logo.png": "logo",
+        "thumb.jpg": "thumb", "disc.png": "disc", "clearart.png": "art",
+    }
+    directory = FileItem(path="/movies/Test", type="dir", storage="local")
+    chain._scrape_images_generic(directory, MediaInfo(), ScrapingTarget.MOVIE, overwrite=True)
+    calls = chain._download_and_save_image.call_args_list
+    assert [(call.kwargs["url"], call.kwargs["path"].name) for call in calls] == [
+        ("fa", "backdrop.jpg"), ("4k", "background.jpg"), ("logo", "clearlogo.png"),
+        ("thumb", "landscape.jpg"), ("disc", "cdart.png"),
+    ]
+    copies = [path.name for call in calls for _, path in call.kwargs.get("reuse_targets", [])]
+    assert copies == []
+
+
+@pytest.mark.parametrize("aliases", [False, True])
+def test_explicit_names_follow_video_and_fill_each_missing_stem(image_context, aliases) -> None:
+    """
+    显式名称按视频主体展开并逐个补缺，兼容别名开关不影响同一地址的下载计划。
+    """
+    chain = image_context.media_chain
+    chain.runtime_config = replace(chain.runtime_config, scrap_image_alias=aliases, scrap_4k_background=True)
+    chain.scraping_policies = ScrapingConfig({"movie_banner": "skip"})
+    chain.artwork = ScrapingArtwork(names={
+        "movie_poster": ["poster", "video", "video-poster", "folder"],
+        "movie_backdrop": ["backdrop", "fanart", "video-fanart"], "movie_thumb": ["source"],
+        "movie_logo": ["video-clearlogo"], "movie_clearart": ["video-clearart"],
+        "movie_disc": ["cdart", "video-disc"], "movie_banner": ["video-banner"],
+    })
+    chain.metadata_img.return_value = {
+        "poster.jpg": "poster", "fanart.jpg": "wide", "backdrop.png": "other", "movie4kbackground.jpg": "4k",
+        "thumb.jpg": "thumb", "logo.png": "logo", "clearart.png": "art", "disc.png": "disc", "banner.jpg": "banner",
+    }
+    parent = FileItem(path="/movies/Test", type="dir", storage="local")
+    movie = FileItem(path="/movies/Test/Film.2025.mkv", type="file", storage="local")
+    chain.storagechain.get_file_item.return_value = None
+    chain.storagechain.list_files.return_value = [
+        FileItem(type="file", name=name) for name in ("POSTER.png", "fanart.JPEG", "LANDSCAPE.jpg", "background.jpg")
+    ]
+    chain._scrape_images_generic(movie, MediaInfo(), ScrapingTarget.MOVIE, parent_fileitem=parent)
+    calls = chain._download_and_save_image.call_args_list
+    assert [call.kwargs["url"] for call in calls] == ["poster", "wide", "thumb", "logo", "art", "disc"]
+    assert [[call.kwargs["path"].name, *[path.name for _, path in call.kwargs.get("reuse_targets", [])]]
+            for call in calls] == [
+        ["Film.2025.jpg", "Film.2025-poster.jpg", "folder.jpg"], ["backdrop.jpg", "Film.2025-fanart.jpg"],
+        ["thumb.jpg"], ["Film.2025-clearlogo.png"], ["Film.2025-clearart.png"], ["cdart.png", "Film.2025-disc.png"],
+    ]
+    chain.storagechain.list_files.assert_called_once_with(parent, recursion=False)
+
+
+@pytest.mark.parametrize("bluray", [False, True])
+def test_movie_directory_video_names_reuse_listing(image_context, bluray) -> None:
+    """
+    非递归初始化目录也为各视频版本写入同名图，蓝光原盘使用完整目录名。
+    """
+    chain = image_context.media_chain
+    chain.scraping_policies = ScrapingConfig({"movie_nfo": "skip"})
+    chain.artwork = ScrapingArtwork(names={"movie_poster": ["cover", "video-poster"]})
+    chain.metadata_img.return_value = {"poster.jpg": "poster"}
+    directory = FileItem(path="/movies/Title.2025", type="dir", storage="local")
+    chain.storagechain.list_files.return_value = [
+        FileItem(type="file", path=f"/movies/Title.2025/{name}") for name in ("Cut.A.mkv", "Cut.B.MP4", "Film.nfo")
+    ]
+    chain.storagechain.contains_bluray_subdirectories.return_value = bluray
+    chain.storagechain.get_file_item.return_value = FileItem(type="file")
+    chain._handle_movie_directory(directory, MetaInfo("Film"), MediaInfo(), True, True, False)
+    stems = ["Title.2025"] if bluray else ["Cut.A", "Cut.B"]
+    chain._download_and_save_image.assert_called_once_with(
+        fileitem=directory, path=Path("/movies/Title.2025/cover.jpg"), url="poster",
+        reuse_targets=[(directory, Path(f"/movies/Title.2025/{stem}-poster.jpg")) for stem in stems],
+    )
+    chain.storagechain.list_files.assert_called_once_with(fileitem=directory)
+
+
+@pytest.mark.parametrize("target,slot,filename,expected", [
+    (ScrapingTarget.TV, "tv_poster", "poster.jpg", ["folder", "cover"]),
+    (ScrapingTarget.SEASON, "season_poster", "season-specials-poster.jpg", ["folder", "cover"]),
+    (ScrapingTarget.EPISODE, "episode_thumb", "episode-thumb.jpg", ["video", "video-thumb"]),
+])
+def test_tv_explicit_names_keep_original_directories(image_context, target, slot, filename, expected) -> None:
+    """
+    整剧、季和单集分别展开目标，特别篇根目录副本始终只写原来的季前缀名。
+    """
+    chain = image_context.media_chain
+    chain.runtime_config = replace(chain.runtime_config, scrap_season_image_to_root=True)
+    chain.scraping_policies = ScrapingConfig({})
+    chain.artwork = ScrapingArtwork(names={slot: expected})
+    chain.metadata_img.return_value = {filename: "image"}
+    chain.storagechain.get_file_item.return_value = None
+    root = FileItem(path="/tv/Show", type="dir", storage="local")
+    season = FileItem(path="/tv/Show/Specials", type="dir", storage="local")
+    episode = FileItem(path="/tv/Show/Specials/Show.S00E01.mkv", type="file", storage="local")
+    media, parent, paths = {
+        ScrapingTarget.TV: (root, None, ["folder.jpg", "cover.jpg"]),
+        ScrapingTarget.SEASON: (season, root, [filename, "Specials/folder.jpg", "Specials/cover.jpg"]),
+        ScrapingTarget.EPISODE: (episode, season, ["Specials/Show.S00E01.jpg", "Specials/Show.S00E01-thumb.jpg"]),
+    }[target]
+    chain._scrape_images_generic(media, MediaInfo(), target, parent_fileitem=parent)
+    chain._download_and_save_image.assert_called_once()
+    call = chain._download_and_save_image.call_args.kwargs
+    targets = [(call["fileitem"], call["path"]), *call["reuse_targets"]]
+    assert [path for _, path in targets] == [Path(root.path) / name for name in paths]
+    assert all(Path(item.path) == path.parent for item, path in targets)
+
+
+def test_season_thumbnail_names_preserve_source_write_policy(image_context) -> None:
+    """
+    缩略图名称同时应用于两个目录，写入由原始图片类型控制，特别篇前缀一致。
+    """
+    chain = image_context.media_chain
+    chain.runtime_config = replace(chain.runtime_config, scrap_image_alias=False, scrap_season_image_to_root=True)
+    chain.scraping_policies = ScrapingConfig({"season_thumb": "overwrite", "season_landscape": "skip"})
+    chain.artwork = ScrapingArtwork(names={"season_thumb": ["landscape"]})
+    chain.metadata_img.return_value = {"season-specials-thumb.jpg": "image"}
+    directory = FileItem(path="/tv/Show/Specials", type="dir", storage="local")
+    root = FileItem(path="/tv/Show", type="dir", storage="local")
+    chain._scrape_images_generic(directory, MediaInfo(), ScrapingTarget.SEASON, parent_fileitem=root, season_number=0)
+    chain._download_and_save_image.assert_called_once_with(
+        fileitem=root, path=Path("/tv/Show/season-specials-landscape.jpg"), url="image",
+        reuse_targets=[(directory, Path("/tv/Show/Specials/landscape.jpg"))],
+    )
+
+
+@pytest.mark.parametrize("write_root", [True, False])
+@pytest.mark.parametrize("locations", [["season"], ["root"], ["season", "root"]])
+@pytest.mark.parametrize("season_number,prefix", [(1, "season01-"), (0, "season-specials-")])
+@pytest.mark.parametrize("kind,names", [
+    ("poster", ["folder", "cover"]), ("banner", ["banner"]),
+    ("thumb", ["thumb", "landscape"]), ("backdrop", ["backdrop", "fanart"]),
+])
+def test_season_locations_and_names_override_global_default(
+        image_context, write_root, locations, season_number, prefix, kind, names,
+) -> None:
+    """
+    四类季图的位置逐项覆盖全局开关，两目录展开所选名称，海报根目录固定 poster。
+    """
+    chain = image_context.media_chain
+    chain.runtime_config = replace(chain.runtime_config, scrap_season_image_to_root=write_root)
+    key = f"season_{kind}"
+    chain.artwork = ScrapingArtwork(names={key: names}, season_locations={key: locations})
+    chain.scraping_policies = ScrapingConfig({})
+    chain.storagechain.get_file_item.return_value = None
+    directory = FileItem(path="/tv/Show/Season", type="dir", storage="local")
+    root = FileItem(path="/tv/Show", type="dir", storage="local")
+    chain.metadata_img.return_value = {f"{prefix}{kind}.png": "image"}
+
+    chain._scrape_images_generic(
+        directory, MediaInfo(), ScrapingTarget.SEASON, parent_fileitem=root, season_number=season_number,
+    )
+
+    root_names = ["poster"] if kind == "poster" else names
+    expected = [(root, Path(root.path) / f"{prefix}{name}.png") for name in root_names] if "root" in locations else []
+    if "season" in locations:
+        expected.extend((directory, Path(directory.path) / f"{name}.png") for name in names)
+    chain._download_and_save_image.assert_called_once()
+    call = chain._download_and_save_image.call_args.kwargs
+    assert [(call["fileitem"], call["path"]), *call.get("reuse_targets", [])] == expected
+    assert {call.kwargs["path"].parent for call in chain.storagechain.get_file_item.call_args_list} == {
+        path.parent for _, path in expected
+    }
+
+
+@pytest.mark.parametrize("season_number,prefix", [(0, "season-specials-"), (12, "season12-")])
+def test_season_root_uses_context_for_unprefixed_provider_image(path_context, season_number, prefix) -> None:
+    """
+    插件返回无前缀季图时使用当前季号，根目录查询失败时保留已选择的季目录目标。
+    """
+    chain = path_context.media_chain
+    directory = FileItem(path="/tv/Show/Season", type="dir", storage="local")
+    root = FileItem(path="/tv/Show", type="dir", storage="local")
+    chain.artwork = ScrapingArtwork(season_locations={"season_backdrop": ["root"]})
+    chain.storagechain.get_parent_item.return_value = root
+    assert chain._get_target_fileitems_and_paths(
+        directory, ScrapingTarget.SEASON, ScrapingMetadata.BACKDROP, "fanart.jpg",
+        names=["backdrop", "fanart"], season_number=season_number,
+    ) == [(root, Path(root.path) / f"{prefix}{name}.jpg") for name in ["backdrop", "fanart"]]
+    chain.storagechain.get_parent_item.return_value = None
+    assert chain._get_target_fileitems_and_paths(
+        directory, ScrapingTarget.SEASON, ScrapingMetadata.BACKDROP, "fanart.jpg", season_number=season_number,
+    ) == []
+    chain.artwork = ScrapingArtwork(season_locations={"season_backdrop": ["season", "root"]})
+    assert chain._get_target_fileitems_and_paths(
+        directory, ScrapingTarget.SEASON, ScrapingMetadata.BACKDROP, "fanart.jpg", season_number=season_number,
+    ) == [(directory, Path(directory.path) / "backdrop.jpg")]
+
+
+@pytest.mark.parametrize("aliases", [True, False])
+@pytest.mark.parametrize("root_exists,season_exists", [(False, False), (True, False), (False, True), (True, True)])
+def test_season_explicit_names_fill_each_directory_and_stem(
+        image_context, aliases, root_exists, season_exists,
+) -> None:
+    """
+    仅补缺逐目录逐名称匹配已有图片，忽略扩展名和大小写，一处存在不遮蔽另一处。
+    """
+    chain = image_context.media_chain
+    chain.runtime_config = replace(chain.runtime_config, scrap_image_alias=aliases)
+    chain.artwork = ScrapingArtwork(
+        names={"season_thumb": ["thumb", "landscape"]}, season_locations={"season_thumb": ["season", "root"]},
+    )
+    chain.scraping_policies = ScrapingConfig({})
+    chain.metadata_img.return_value = {"season01-landscape.jpg": "image"}
+    root = FileItem(path="/tv/Show", type="dir", storage="local")
+    directory = FileItem(path="/tv/Show/Season", type="dir", storage="local")
+    chain.storagechain.get_file_item.return_value = None
+    existing = {root.path: ["SEASON01-THUMB.PNG"] if root_exists else [],
+                directory.path: ["LANDSCAPE.JPEG"] if season_exists else []}
+    chain.storagechain.list_files.side_effect = lambda item, recursion: [
+        FileItem(type="file", name=name) for name in existing[item.path]
+    ]
+
+    chain._scrape_images_generic(
+        directory, MediaInfo(), ScrapingTarget.SEASON, parent_fileitem=root, season_number=1,
+    )
+
+    expected = []
+    if not root_exists:
+        expected.append(Path(root.path) / "season01-thumb.jpg")
+    expected.append(Path(root.path) / "season01-landscape.jpg")
+    expected.append(Path(directory.path) / "thumb.jpg")
+    if not season_exists:
+        expected.append(Path(directory.path) / "landscape.jpg")
+    chain._download_and_save_image.assert_called_once()
+    call = chain._download_and_save_image.call_args.kwargs
+    assert [call["path"], *[path for _, path in call.get("reuse_targets", [])]] == expected
+    assert chain.storagechain.list_files.call_count == 2
 
 
 def test_scrape_images_mapping(image_context) -> None:

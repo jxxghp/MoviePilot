@@ -275,7 +275,8 @@ def test_host_config_reload_resolver_binds_current_doh_owner(monkeypatch):
     reload_config.assert_called_once_with()
 
 
-def test_host_resolver_binds_current_scraping_owner(monkeypatch):
+@pytest.mark.parametrize("key", ["ScrapingSwitchs", "ScrapingArtwork"])
+def test_host_resolver_binds_current_scraping_owner(monkeypatch, key):
     """
     宿主 resolver 必须把同步重载处理器绑定到当前 Chain 单例。
     """
@@ -293,7 +294,7 @@ def test_host_resolver_binds_current_scraping_owner(monkeypatch):
 
     eventmanager._EventManager__invoke_handler_by_type_sync(
         ScrapingChain.handle_config_changed,
-        _build_event({"ScrapingSwitchs"}),
+        _build_event({key}),
     )
 
     reload_config.assert_called_once_with()

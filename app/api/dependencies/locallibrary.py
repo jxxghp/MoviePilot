@@ -478,17 +478,28 @@ class LocalStream:
             if remote and (remote.kind != "smb" or mode not in ("auto", "720") or burn):
                 raise HTTPException(404, "媒体版本不可用")
             stamp = 0 if remote else path.stat().st_mtime_ns
-            points = files.boundaries(path, stamp, duration, mode in ("aac", "remux"))
+            points = files.boundaries(path, stamp, duration, mode in ("aac", "remux", "fmp4"))
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             raise HTTPException(503, "无法生成分片索引，请改用原画或兼容 720p") from exc
+
         def render_segment(position: float, quality: str, length: float) -> StreamingResponse:
             """
-            按选定原画的动态范围生成单个分片，共享文件不交给本机文件接口。
+            按选定原画的动态范围或直通轨道生成单个分片，共享文件不交给本机文件接口。
             """
-            original = self.view.require(item_id).media_sources[0]
-            return _render(request, path, position, "720" if burn else quality,
-                           any(track.video_range in {"PQ", "HLG"} for track in original.streams),
-                           length, burn, remote)
+            base_id = source.id.split("_", 1)[0]
+            sources = self.view.require(item_id).media_sources
+            original = next((item for item in sources if item.id == base_id), sources[0])
+            video = next((track for track in original.streams if track.type == "video"), None)
+            audio = files.default_audio_track(original.streams)
+            copy_audio = not audio or (audio.codec or "").lower() == "aac"
+            return _render(
+                request, path, position, "720" if burn else quality,
+                any(track.video_range in {"PQ", "HLG"} for track in original.streams),
+                length, burn, remote,
+                video_codec=video.codec if video else None,
+                copy_audio=copy_audio,
+                audio_index=audio.index if audio else None,
+            )
 
         return hls_response(request, params, mode, points, render_segment)
 
@@ -529,6 +540,32 @@ async def watch_segment(request: Request) -> AsyncIterator[None]:
         await asyncio.gather(watcher, return_exceptions=True)
 
 
+def _fmp4_hls_response(request: Request, url: str, points: tuple[float, ...], segment: str | None,
+                       render_segment: Callable[[float, str, float], StreamingResponse]) -> StreamingResponse:
+    """
+    校验并响应分段 MP4 直通清单、初始化段（init.mp4）和媒体片段（*.m4s）。
+
+    :param request: 播放器的清单或分片请求
+    :param url: 已绑定授权参数的同源相对地址
+    :param points: 当前原画的关键帧分片边界
+    :param segment: 查询参数中的分片名
+    :param render_segment: 按起点、档位和时长渲染单个片段的回调
+    :return: 清单、初始化段或媒体分片响应
+    """
+    if segment is None:
+        return _playlist_response(request, files.fmp4_playlist(url, points))
+    if segment == "init.mp4":
+        if request.method == "HEAD":
+            return StreamingResponse(iter([]), media_type="video/mp4", headers={"Cache-Control": "private, no-store"})
+        return render_segment(0.0, "fmp4_init", 0.1)
+    if not re.fullmatch(r"[0-9]{1,7}[.]m4s", segment) or int(segment[:-4]) >= len(points) - 1:
+        raise HTTPException(404, "无此媒体分片")
+    if request.method == "HEAD":
+        return StreamingResponse(iter([]), media_type="video/iso.segment", headers={"Cache-Control": "private, no-store"})
+    index = int(segment[:-4])
+    return render_segment(points[index], "fmp4", points[index + 1] - points[index])
+
+
 def hls_response(request: Request, params: dict[str, str], mode: str, points: tuple[float, ...],
                  render_segment: Callable[[float, str, float], StreamingResponse]) -> StreamingResponse:
     """
@@ -553,6 +590,8 @@ def hls_response(request: Request, params: dict[str, str], mode: str, points: tu
         url += "&quality=" + quality
     elif quality is not None:
         raise HTTPException(404, "当前版本不支持自适应码率")
+    if mode == "fmp4":
+        return _fmp4_hls_response(request, url, points, segment, render_segment)
     if segment is None:
         return _playlist_response(request, files.playlist(url, points))
     if not re.fullmatch(r"[0-9]{1,7}[.]ts", segment) or int(segment[:-3]) >= len(points) - 1:
@@ -578,7 +617,8 @@ def _playlist_response(request: Request, body: bytes) -> StreamingResponse:
 
 def _render(request: Request, path: Path | AbstractContextManager[str], position: float, mode: str, hdr: bool = False,
             length: float = files.SEGMENT_SECONDS, burn: files.BurnTrack | None = None,
-            remote: StorageDirectory | None = None) -> StreamingResponse:
+            remote: StorageDirectory | None = None, *, video_codec: str | None = None,
+            copy_audio: bool = False, audio_index: int | None = None) -> StreamingResponse:
     """
     不向客户端回显命令行、源文件或进程错误内容。
 
@@ -590,17 +630,27 @@ def _render(request: Request, path: Path | AbstractContextManager[str], position
     :param burn: 可选的烧录字幕轨
     :param hdr: 是否映射动态范围
     :param remote: 已授权的共享目录
+    :param video_codec: fMP4 直通时的源视频编码名
+    :param copy_audio: fMP4 直通时是否直接复制默认音轨
+    :param audio_index: fMP4 直通时默认音轨的流序号
     :return: 转换输出
     """
     try:
-        data = files.render(path, position, mode, hdr, length, burn, remote=remote,
-                            disconnect=getattr(request.state, "segment_disconnect", None))
+        data = files.render(
+            path, position, mode, hdr, length, burn, remote=remote,
+            disconnect=getattr(request.state, "segment_disconnect", None),
+            video_codec=video_codec, copy_audio=copy_audio, audio_index=audio_index,
+        )
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise HTTPException(503, "当前无法生成兼容媒体") from exc
     if not data:
         raise HTTPException(503, "当前无法生成兼容媒体")
-    return StreamingResponse(iter([data]), media_type="image/jpeg" if mode == "preview" else "video/mp2t",
-                             headers={"Cache-Control": "private, no-store"})
+    media_type = {
+        "preview": "image/jpeg",
+        "fmp4_init": "video/mp4",
+        "fmp4": "video/iso.segment",
+    }.get(mode, "video/mp2t")
+    return StreamingResponse(iter([data]), media_type=media_type, headers={"Cache-Control": "private, no-store"})
 
 
 def available(user: TokenPayload) -> bool:

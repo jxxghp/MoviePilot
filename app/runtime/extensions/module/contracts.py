@@ -820,6 +820,7 @@ _METHOD_CONTRACTS = {
         result_shape=ModuleResultShape.MAPPING,
         aggregation=ModuleResultAggregation.FIRST_NON_EMPTY,
         required_parameters=("mediainfo", "season", "episode"),
+        optional_parameters=("preferred_artwork", "artwork_preferences"),
     ),
     "metadata_nfo": ModuleMethodContract(
         family="metadata",

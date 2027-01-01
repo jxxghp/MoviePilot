@@ -480,11 +480,11 @@ class ConfigModel(BaseModel):
     )
     SCRAP_SEASON_IMAGE_TO_ROOT: bool = Field(
         default=True,
-        description='季图片是否同时写入剧集根目录；关闭后仅写季目录，不清理已有图片',
+        description='未单独指定保存位置的季图片是否同时写入剧集根目录，关闭后仅写季目录，不清理已有图片',
     )
     SCRAP_IMAGE_ALIAS: bool = Field(
         default=True,
-        description='是否为背景图和缩略图写入兼容别名文件；关闭后每张图片只写入来源名称',
+        description='是否为背景图和缩略图写入兼容别名文件，已指定文件名数组的类型仅写入所选名称',
     )
     SCRAP_4K_BACKGROUND: bool = Field(
         default=True,

@@ -170,6 +170,34 @@ def test_fanart_season_image_suffix_is_normalized(season, prefix) -> None:
     assert images == {f"{prefix}-poster.jpg": "https://artwork.invalid/season.JPEG?key=value"}
 
 
+@pytest.mark.parametrize("season", [None, 0, 2])
+def test_fanart_scrape_language_order_is_independent_of_display(monkeypatch, season) -> None:
+    """
+    刮削先按用户语言、再按点赞数选图，展示图仍优先界面语言，多个季独立筛选。
+    """
+    from app.runtime.localization import LocaleHelper
+
+    monkeypatch.setattr(LocaleHelper, "get_current_locale", lambda: "zh-CN")
+    monkeypatch.setattr(settings, "FANART_LANG", "ja,en,zh")
+    candidates = [
+        {"url": "https://artwork.invalid/zh.jpg", "lang": "zh", "likes": "99", "season": season},
+        {"url": "https://artwork.invalid/one.jpg", "lang": "en", "likes": "1", "season": season},
+        {"url": "https://artwork.invalid/two.png", "lang": "en", "likes": "2", "season": season},
+        {"url": "", "lang": "ja", "season": season},
+    ]
+    name = "movieposter" if season is None else "seasonposter"
+    if season is not None:
+        candidates.append({"url": "https://artwork.invalid/other.jpg", "lang": "ja", "season": "1"})
+    prefix = {None: "", 0: "season-specials-", 2: "season02-"}[season]
+    extract = FanartModule()._FanartModule__extract_images
+    assert extract(MediaInfo(), {name: candidates}, season=season) == {
+        f"{prefix}poster.png": "https://artwork.invalid/two.png"
+    }
+    assert extract(MediaInfo(), {name: candidates}, season=season, image_languages={}) == {
+        f"{prefix}poster.jpg": "https://artwork.invalid/zh.jpg"
+    }
+
+
 def test_fanart_missing_warning_is_deduplicated_across_repeated_calls(monkeypatch) -> None:
     """
     同一剧集在逐集整理与刮削重复命中缺图缓存时，只通过 warning 输出一次告警。
