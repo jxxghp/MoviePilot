@@ -1005,8 +1005,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 12150,
-  "edge_sha256": "2d3f7b58c443305fad304683690cfcdb189030eabd22e9399383e677cbd75a97",
+  "edge_count": 12154,
+  "edge_sha256": "eac038000595a7e741055c7638d6679edb3f7a686f5cb733401838974fb4ea85",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -1384,6 +1384,8 @@
     "app.adapters.system.workers.runner -> app.runtime.settings",
     "app.adapters.system.workers.runner -> app.runtime.workers",
     "app.adapters.system.workers.runner -> app.runtime.workers.manager",
+    "app.adapters.web.clientctx -> app.runtime",
+    "app.adapters.web.clientctx -> app.runtime.clientctx",
     "app.adapters.web.correlation -> app.runtime",
     "app.adapters.web.correlation -> app.runtime.correlation",
     "app.adapters.web.health -> app.runtime",
@@ -8578,6 +8580,7 @@
     "app.factory -> app.adapters.observability",
     "app.factory -> app.adapters.observability.otel",
     "app.factory -> app.adapters.web",
+    "app.factory -> app.adapters.web.clientctx",
     "app.factory -> app.adapters.web.correlation",
     "app.factory -> app.adapters.web.docs",
     "app.factory -> app.adapters.web.health",
@@ -8680,6 +8683,7 @@
     "app.modules._base.embybrowse -> app.modules._base",
     "app.modules._base.embybrowse -> app.modules._base.mediaserver",
     "app.modules._base.embybrowse -> app.runtime",
+    "app.modules._base.embybrowse -> app.runtime.clientctx",
     "app.modules._base.embybrowse -> app.runtime.log",
     "app.modules._base.embybrowse -> app.schemas",
     "app.modules._base.embybrowse -> app.schemas.mediaserver",
@@ -13159,7 +13163,7 @@
     "app.workflow.storage -> app.schemas.file",
     "app.workflow.storage -> app.schemas.workflow"
   ],
-  "module_count": 1349,
+  "module_count": 1351,
   "modules": [
     "app",
     "app.adapters",
@@ -13241,6 +13245,7 @@
     "app.adapters.system.workers.protocol",
     "app.adapters.system.workers.runner",
     "app.adapters.web",
+    "app.adapters.web.clientctx",
     "app.adapters.web.correlation",
     "app.adapters.web.docs",
     "app.adapters.web.health",
@@ -14245,6 +14250,7 @@
     "app.runtime.capabilities.model",
     "app.runtime.capabilities.registry",
     "app.runtime.capabilities.runtime",
+    "app.runtime.clientctx",
     "app.runtime.coalesce",
     "app.runtime.compat",
     "app.runtime.compat.diagnostics",
