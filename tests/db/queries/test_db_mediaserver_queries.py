@@ -541,3 +541,47 @@ def test_delete_excluded_servers_with_empty_list_clears_everything(db):
 
     assert MediaServerItem.get_by_itemid(db.session, "orphan-1") is None
     assert MediaServerItem.get_by_itemid(db.session, "orphan-2") is None
+
+
+def test_async_queries_respect_enabled_servers_scope(db):
+    """
+    异步存在性与标题回退查询必须遵守启用服务器范围：空范围短路，限定列表只命中已启用服务。
+    """
+    db.add(
+        _item("emby", "scope-emby", title="范围测试片", year="2026", media_id="scope-1"),
+        _item("plex", "scope-plex", title="范围测试片", year="2026", media_id="scope-1"),
+    )
+
+    async def check(session) -> None:
+        assert await MediaServerItem.async_exist_by_media_identity(
+            session, MediaSource.TMDB, "scope-1", "电影", server="plex"
+        ) is not None
+        assert await MediaServerItem.async_exist_by_media_identity(
+            session, MediaSource.TMDB, "scope-1", "电影", servers=()
+        ) is None
+        hit = await MediaServerItem.async_exist_by_media_identity(
+            session, MediaSource.TMDB, "scope-1", "电影", servers=("plex",)
+        )
+        assert hit is not None and hit.server == "plex"
+
+        assert await MediaServerItem.async_list_cross_source_by_title(
+            session, "范围测试片", "电影", "2026", MediaSource.Douban, servers=()
+        ) == []
+        cross_hits = await MediaServerItem.async_list_cross_source_by_title(
+            session, "范围测试片", None, "2026", MediaSource.Douban, servers=("emby",)
+        )
+        assert [item.server for item in cross_hits] == ["emby"]
+
+        assert await MediaServerItem.async_exists_by_title(
+            session, "范围测试片", "电影", "2026", servers=()
+        ) is None
+        title_by_server = await MediaServerItem.async_exists_by_title(
+            session, "范围测试片", "电影", "2026", server="plex"
+        )
+        assert title_by_server is not None and title_by_server.server == "plex"
+        title_by_servers = await MediaServerItem.async_exists_by_title(
+            session, "范围测试片", "电影", "2026", servers=("emby",)
+        )
+        assert title_by_servers is not None and title_by_servers.server == "emby"
+
+    db.run_async_session(check)

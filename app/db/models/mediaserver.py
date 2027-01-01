@@ -173,10 +173,32 @@ class MediaServerItem(Base):
         return item
 
     @classmethod
+    def _apply_server_scope(
+            cls,
+            statement: Select[tuple["MediaServerItem"]],
+            server: Optional[str] = None,
+            servers: Optional[Collection[str]] = None,
+            *,
+            exclude_local_default: bool = True,
+    ) -> Select[tuple["MediaServerItem"]]:
+        """
+        为查询语句附加媒体服务器范围约束；未指定外部列表时默认排除本地媒体库条目。
+        """
+        if server:
+            return statement.where(cls.server == server)
+        if servers is not None:
+            return statement.where(cls.server.in_(tuple(servers)))
+        if exclude_local_default:
+            # 未绑定成员的通用查询只包含外部缓存。本地命中由授权视图投影。
+            return statement.where(or_(cls.server.is_(None), cls.server != LOCAL_MEDIA_SERVER))
+        return statement
+
+    @classmethod
     def _cross_source_title_statement(
             cls, title: str, mtype: Optional[str], year: str | int,
             media_source: MediaSource | str, server: Optional[str] = None,
             servers: Optional[Collection[str]] = None,
+            exclude_local_default: bool = False,
     ) -> Select[tuple["MediaServerItem"]]:
         """
         构造跨来源标题回退查询；同来源条目在精确身份未命中时必然是另一部作品。
@@ -188,10 +210,9 @@ class MediaServerItem(Base):
         )
         if mtype:
             statement = statement.where(cls.item_type == mtype)
-        if server:
-            statement = statement.where(cls.server == server)
-        elif servers is not None:
-            statement = statement.where(cls.server.in_(tuple(servers)))
+        statement = cls._apply_server_scope(
+            statement, server=server, servers=servers, exclude_local_default=exclude_local_default
+        )
         return statement.order_by(cls.id)
 
     @classmethod
@@ -228,18 +249,15 @@ class MediaServerItem(Base):
         """
         if not server and servers is not None and not servers:
             return None
-        statement = select(cls).filter(
-            cls.media_source == str(media_source),
-            cls.media_id == str(media_id),
-            cls.item_type == mtype,
+        statement = cls._apply_server_scope(
+            select(cls).filter(
+                cls.media_source == str(media_source),
+                cls.media_id == str(media_id),
+                cls.item_type == mtype,
+            ),
+            server=server,
+            servers=servers,
         )
-        if server:
-            statement = statement.filter(cls.server == server)
-        elif servers is not None:
-            statement = statement.where(cls.server.in_(tuple(servers)))
-        else:
-            # 未绑定成员的通用查询只包含外部缓存。本地命中由授权视图投影。
-            statement = statement.where(or_(cls.server.is_(None), cls.server != LOCAL_MEDIA_SERVER))
         result = await db.execute(statement)
         item: Optional[Self] = result.scalars().first()
         return item
@@ -256,11 +274,8 @@ class MediaServerItem(Base):
         if not server and servers is not None and not servers:
             return []
         statement = cls._cross_source_title_statement(
-            title, mtype, year, media_source, server, servers=servers
+            title, mtype, year, media_source, server, servers=servers, exclude_local_default=True
         )
-        if not server and servers is None:
-            # 未绑定成员的通用查询只包含外部缓存。本地命中由授权视图投影。
-            statement = statement.where(or_(cls.server.is_(None), cls.server != LOCAL_MEDIA_SERVER))
         result = await db.execute(statement)
         return list(result.scalars().all())
 
@@ -287,13 +302,7 @@ class MediaServerItem(Base):
                 cls.item_type == mtype,
                 cls.year == str(year),
             )
-        if server:
-            statement = statement.filter(cls.server == server)
-        elif servers is not None:
-            statement = statement.where(cls.server.in_(tuple(servers)))
-        else:
-            # 未绑定成员的通用查询只包含外部缓存。本地命中由授权视图投影。
-            statement = statement.where(or_(cls.server.is_(None), cls.server != LOCAL_MEDIA_SERVER))
+        statement = cls._apply_server_scope(statement, server=server, servers=servers)
         result = await db.execute(statement)
         item: Optional[Self] = result.scalars().first()
         return item

@@ -707,7 +707,7 @@ def test_disabled_music_sync_skips_music_servers_and_libraries(monkeypatch):
 
 def test_config_changed_cleans_disabled_or_removed_mediaserver_cache(monkeypatch):
     """
-    修改媒体服务器配置禁用或移除 Emby 时，立即清理其同步缓存，不等待下一次定时同步。
+    修改媒体服务器配置禁用或移除 Emby 时，通过 ConfigReloadMixin 立即清理其同步缓存，不等待下一次定时同步。
     """
     from unittest.mock import Mock
 
@@ -721,15 +721,19 @@ def test_config_changed_cleans_disabled_or_removed_mediaserver_cache(monkeypatch
     chain.media_server_repository = repository
 
     # 仅保留启用的服务器，忽略禁用项
-    chain.cleanup_disabled_servers(
+    monkeypatch.setattr(
+        MEDIA_SERVER_CHAIN_MODULE,
+        "get_mediaserver_configs",
+        lambda: [
+            SimpleNamespace(name="Emby", type="emby", enabled=False),
+            SimpleNamespace(name="Plex", type="plex", enabled=True),
+        ],
+    )
+    chain.handle_config_changed(
         Event(
             EventType.ConfigChanged,
             ConfigChangeEventData(
                 key={SystemConfigKey.MediaServers.value},
-                value=[
-                    {"name": "Emby", "type": "emby", "enabled": False},
-                    {"name": "Plex", "type": "plex", "enabled": True},
-                ],
                 change_type="update",
             ),
         )
@@ -738,12 +742,16 @@ def test_config_changed_cleans_disabled_or_removed_mediaserver_cache(monkeypatch
 
     # 全部禁用或清空列表时传入空列表清理所有外部服务器缓存
     repository.reset_mock()
-    chain.cleanup_disabled_servers(
+    monkeypatch.setattr(
+        MEDIA_SERVER_CHAIN_MODULE,
+        "get_mediaserver_configs",
+        lambda: [],
+    )
+    chain.handle_config_changed(
         Event(
             EventType.ConfigChanged,
             ConfigChangeEventData(
                 key={SystemConfigKey.MediaServers.value},
-                value=[],
                 change_type="update",
             ),
         )
@@ -752,12 +760,11 @@ def test_config_changed_cleans_disabled_or_removed_mediaserver_cache(monkeypatch
 
     # 非 MediaServers 配置变更不触发清理
     repository.reset_mock()
-    chain.cleanup_disabled_servers(
+    chain.handle_config_changed(
         Event(
             EventType.ConfigChanged,
             ConfigChangeEventData(
                 key={SystemConfigKey.Downloaders.value},
-                value=[],
                 change_type="update",
             ),
         )
