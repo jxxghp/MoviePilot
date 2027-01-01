@@ -111,7 +111,7 @@ Identity scope: `bound_user`; required role: `user`.
 ### `filter.test`
 `GET /api/v1/system/ruletest`; policy effect: `external_side_effect`.
 Purpose: 使用精确命名规则组测试标题及可选副标题。
-Identity scope: `bound_user`; required role: `user`.
+Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: none
 - `query`: `rulegroup_name*` (string): filter.groups 返回的精确过滤规则组名称。; `subtitle` (string|null): 媒体识别时与标题配合使用的可选副标题。; `title*` (string): 操作使用的媒体、种子、订阅或历史标题。; `trace` (boolean; default `False`): 返回已保存规则组每一档的实际求值结果和跳过原因
 - `body`: none

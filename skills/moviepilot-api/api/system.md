@@ -15,7 +15,7 @@ Identity scope: `bound_user`; required role: `user`.
 ### `system.module.list`
 `GET /api/v1/system/modulelist`; policy effect: `safe_read`.
 Purpose: 列出已启用模块标识及本地化名称。
-Identity scope: `bound_user`; required role: `user`.
+Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: none
 - `query`: none
 - `body`: none
@@ -31,7 +31,7 @@ Identity scope: `admin`; required role: `system_admin`.
 ### `system.module.test`
 `GET /api/v1/system/moduletest/{moduleid}`; policy effect: `external_side_effect`.
 Purpose: 对指定已启用模块执行内置可用性测试。
-Identity scope: `bound_user`; required role: `user`.
+Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: `moduleid*` (string): system.module.list 返回的精确已加载模块标识。
 - `query`: none
 - `body`: none
@@ -39,7 +39,7 @@ Identity scope: `bound_user`; required role: `user`.
 ### `system.network.targets`
 `GET /api/v1/system/nettest/targets`; policy effect: `safe_read`.
 Purpose: 列出获准网络测试目标及脱敏目标地址，不暴露请求路径、查询参数或凭据。
-Identity scope: `bound_user`; required role: `user`.
+Identity scope: `admin`; required role: `system_admin`.
 - `response`: `data` remains a list; omitting both `page` and `count` keeps the complete legacy result. `collection.result_count` reports the returned items and `collection.total_count` reports the exact pre-pagination total. For counts or summaries, send `page=1,count=1`, read `collection.total_count`, and do not fall back to a database query because the item preview was truncated.
 - `path_params`: none
 - `query`: `count` (integer|null): 旧版完整列表接口的可选每页条数；提供 page 或 count 即启用分页，此时省略 count 使用 50 条。; `page` (integer|null): 旧版完整列表接口的可选页码，从 1 开始；同时省略 page 和 count 时保留原有完整结果。
@@ -48,7 +48,7 @@ Identity scope: `bound_user`; required role: `user`.
 ### `system.network.test`
 `GET /api/v1/system/nettest`; policy effect: `external_side_effect`.
 Purpose: 测试一个获准目标，或受约束的历史 URL 输入的连通性。
-Identity scope: `bound_user`; required role: `user`.
+Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: none
 - `query`: `include` (string|null): 发布版本必须匹配的正则或过滤表达式。; `target_id` (string|null): system.network.targets 返回的获准内置网络测试目标标识。; `url` (string|null): 当前字段表示的站点、存储或种子地址。
 - `body`: none
