@@ -188,6 +188,11 @@ class SqlAlchemyUserRepository(UserRepository):
         old_name = model.name
         new_name = str(payload.get("name", old_name))
         values = {key: value for key, value in payload.items() if key != "id"}
+        # 旧客户端保存完整权限时可能不识别新增分类，在锁内保留原授权及显式撤销。
+        if "permissions" in values and isinstance(model.permissions, Mapping) and "library" in model.permissions:
+            permissions = dict(values["permissions"] or {})
+            permissions.setdefault("library", model.permissions["library"])
+            values["permissions"] = permissions
         for key, value in values.items():
             setattr(model, key, value)
         try:

@@ -9,7 +9,7 @@ from fastapi import Depends
 from app.adapters.system.host import SystemUtils
 from app.adapters.web.security.access import verify_apitoken
 from app.api.context import get_api_runtime_config, resolve_api_runtime_config
-from app.api.dependencies.auth import get_current_active_superuser
+from app.api.dependencies.auth import get_current_active_superuser, require_web_operation
 from app.api.dependencies.dashboard import sample_downloader
 from app.api.dependencies.history import get_dashboard_query_service
 from app.api.response import (
@@ -61,7 +61,7 @@ def _build_downloader(
 def statistic(
     name: Optional[str] = None,
     service: DashboardQueryService = Depends(get_dashboard_query_service),
-    _: Any = Depends(get_current_active_superuser),
+    _: Any = Depends(require_web_operation("library.browse")),
 ) -> Any:
     """
     查询媒体数量统计信息

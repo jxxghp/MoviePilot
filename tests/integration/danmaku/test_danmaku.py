@@ -565,7 +565,7 @@ def test_stream_info_exposes_danmaku_metadata_without_server_directory_path(
     )
     app = FastAPI()
     app.include_router(mediaserver_endpoint.router, prefix="/api/v1/mediaserver")
-    app.dependency_overrides[api_verify_token] = lambda: TokenPayload(
+    app.dependency_overrides[mediaserver_endpoint.require_library] = lambda: TokenPayload(
         sub=1,
         username="admin",
         super_user=True,

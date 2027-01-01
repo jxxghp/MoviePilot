@@ -49,8 +49,8 @@ def playback_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(mediaserver, "_configured_stream_hosts", lambda *_args, **_kwargs: {"media.test"})
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
-    app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=17)
-    app.dependency_overrides[mediaserver.verify_media_stream_token] = lambda: TokenPayload(sub=17)
+    app.dependency_overrides[mediaserver.require_library] = lambda: TokenPayload(sub=17)
+    app.dependency_overrides[mediaserver.require_library_stream] = lambda: TokenPayload(sub=17)
     with TestClient(app) as client:
         yield client, chain, path
 

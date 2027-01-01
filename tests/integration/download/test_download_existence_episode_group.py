@@ -70,7 +70,7 @@ def test_notexists_api_returns_all_group_seasons(grouped_existence, monkeypatch,
     owner, recognize, exists = grouped_existence
     monkeypatch.setattr(mediaserver, "DownloadChain", lambda: owner)
     app = FastAPI()
-    app.dependency_overrides[mediaserver.verify_token] = lambda: None
+    app.dependency_overrides[mediaserver.require_library] = lambda: None
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
     payload = {
         "media_source": "themoviedb", "media_id": "107371", "tmdb_id": 107371,

@@ -306,6 +306,7 @@ class MediaStatusService:
     async def query(
         self, items: list[MediaStatusQuery], *, username: Optional[str], owner_identity: Optional[str],
         cached_mappings: Optional[Callable[[set[_Identity]], tuple[MediaMapping, ...]]],
+        include_library: bool = True,
     ) -> list[MediaStatusResult]:
         """
         同批重复项只解析一次，所有候选分别批量读取，再按原顺序展开。
@@ -314,6 +315,7 @@ class MediaStatusService:
         :param username: 非管理员用户名，管理员传 None
         :param owner_identity: 非管理员的稳定账号身份
         :param cached_mappings: 本机关系快照读取器，未装配时跳过跨源确认
+        :param include_library: 当前账号是否可查询媒体库，关闭时只处理订阅状态
         :return: 与输入等长且顺序相同的轻量状态
         """
         keys = [item.model_dump_json(exclude_none=True) for item in items]
@@ -333,7 +335,7 @@ class MediaStatusService:
         seasons = any(item.season is not None for item in library_items) or any(
             target and target.season is not None for target in targets.values()
         )
-        library = _Candidates(await self._library.async_card_items(ids, titles, seasons) if ids or titles else [])
+        library = _Candidates(await self._library.async_card_items(ids, titles, seasons) if include_library and (ids or titles) else [])
         ids = {item.media_id for item in unique.values() if item.media_id}
         ids.update(row.media_id for row in relations)
         ids.update(target.media_id for target in targets.values() if target)

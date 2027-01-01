@@ -135,6 +135,34 @@ async def test_user_repository_paginates_and_counts_in_database(tmp_path) -> Non
 
 
 @pytest.mark.asyncio
+async def test_permission_roundtrip_and_legacy_user_update(tmp_path) -> None:
+    """
+    新版用户 API 可授予及撤销独立权限，旧版保存其他权限时保留当前授权。
+    """
+    from app.schemas.user import User as UserResponse
+    from app.schemas.user import UserUpdate
+
+    async with _user_write_context(tmp_path / "library-permission.db") as (session, _):
+        user = User(name="library-user", permissions={"search": True, "library": True})
+        session.add(user)
+        await session.commit()
+        repository = SqlAlchemyUserRepository(session)
+        for permissions, expected in (
+            ({"search": False}, True),
+            ({"search": True, "library": False}, False),
+            ({"search": False}, False),
+            ({"search": True, "library": True}, True),
+        ):
+            payload = UserUpdate(id=user.id, name=user.name, permissions=permissions)
+            updated = await repository.async_update(user.id, payload.model_dump(exclude_unset=True))
+            await session.commit()
+            assert updated.user.permissions["library"] is expected
+            assert updated.user.permissions["search"] is permissions["search"]
+            response = UserResponse.model_validate(updated.user)
+            assert response.model_dump()["permissions"]["library"] is expected
+
+
+@pytest.mark.asyncio
 async def test_user_snapshots_are_detached_and_deeply_frozen(user_repository) -> None:
     """
     会话关闭后公开与认证快照仍可读，嵌套 JSON 不可被调用方修改。

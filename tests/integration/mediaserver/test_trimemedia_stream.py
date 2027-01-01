@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from app.adapters import mediastream
 from app.adapters.web.security import access
+from app.api.dependencies.auth import get_auth_service
 from app.api.endpoints import mediaserver
 from app.application.playback import PlaybackSessionRegistry
 from app.application.security.token import create_access_token, decode_access_token
@@ -74,7 +75,9 @@ def playback(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(access, "_token_decoder", decode_access_token)
     app = FastAPI()
     app.include_router(mediaserver.router, prefix=_PREFIX)
-    app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=1, username="viewer")
+    member = SimpleNamespace(is_superuser=False, permissions={"library": True}, is_active=True)
+    app.dependency_overrides[get_auth_service] = lambda: SimpleNamespace(get_user_by_id=lambda _: member)
+    app.dependency_overrides[mediaserver.require_library] = lambda: TokenPayload(sub=1, username="viewer")
     with TestClient(app) as http:
         yield SimpleNamespace(http=http, api=api, chain=chain, validator=validator, upstream=upstream,
                               auth={"Authorization": "Bearer " + create_access_token(1, "viewer")}, conf=conf)

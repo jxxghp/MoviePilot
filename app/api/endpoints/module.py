@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import Depends
 
 from app.adapters.web.security.access import verify_token
-from app.api.dependencies.auth import get_current_active_superuser_async
+from app.api.dependencies.auth import get_current_active_superuser, get_current_active_superuser_async
 from app.api.principal import ApiPrincipal
 from app.api.response import ResponseAPIRouter
 from app.application.configuration import get_runtime_settings
@@ -53,7 +53,7 @@ def _module_description(module_id: str, name: str, module_type: str) -> str:
     response_model=_SchemaResponse[_SchemaSystemModuleListData],
 )
 def modulelist(
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: ApiPrincipal = Depends(get_current_active_superuser),
 ) -> _SchemaResponse[dict[str, Any]]:
     """
     查询当前配置下应参与健康检查的模块 ID 列表。
@@ -169,7 +169,7 @@ async def module_settings(
 )
 def moduletest(
     moduleid: str,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: ApiPrincipal = Depends(get_current_active_superuser),
 ) -> _SchemaResponse[None]:
     """
     运行指定模块的内置可用性测试。

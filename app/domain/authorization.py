@@ -114,7 +114,7 @@ CHANNEL_PUBLIC_OPERATIONS = frozenset(
 )
 
 # 网页普通用户支持的顶层权限分类；admin 标记不能授予超级管理员身份。
-WEB_PERMISSION_CATEGORIES = ("discovery", "search", "subscribe", "manage")
+WEB_PERMISSION_CATEGORIES = ("discovery", "search", "subscribe", "library", "manage")
 
 # 网页权限分类的中文名称，用于向模型说明当前用户具备的真实边界。
 WEB_PERMISSION_CATEGORY_LABELS = {
@@ -122,6 +122,7 @@ WEB_PERMISSION_CATEGORY_LABELS = {
     "search": "资源搜索",
     "subscribe": "订阅管理",
     "manage": "系统管理（站点/下载/历史/文件/工作流等受托管理项）",
+    "library": "媒体库与播放",
 }
 
 # 网页功能级权限键的中文名称，与前端权限配置保持一致。
@@ -169,7 +170,8 @@ WEB_OPERATION_REQUIREMENTS: dict[str, tuple[WebPermissionRequirement, ...]] = {
         ("discovery", "discovery.explore"),
     ),
     "music.explore": (("discovery", "discovery.explore"),),
-    "library.latest": (("discovery", None),),
+    "library.latest": (("library", None),),
+    "library.browse": (("library", None),),
     # 媒体资料查询（发现、搜索、订阅流程均依赖基础识别与详情）
     "media.search": (
         ("discovery", None),
@@ -216,7 +218,7 @@ WEB_OPERATION_REQUIREMENTS: dict[str, tuple[WebPermissionRequirement, ...]] = {
         ("subscribe", None),
         ("manage", None),
     ),
-    "library.exists": (("discovery", None), ("search", "search.resource"), ("subscribe", None)),
+    "library.exists": (("library", None),),
     "music.recognize": (("discovery", None), ("search", "search.resource"), ("subscribe", None)),
     "music.album.get": (
         ("discovery", None),
@@ -263,7 +265,6 @@ WEB_OPERATION_REQUIREMENTS: dict[str, tuple[WebPermissionRequirement, ...]] = {
     "filter.builtin": (("search", "search.resource"), ("subscribe", None)),
     "filter.custom": (("search", "search.resource"), ("subscribe", None)),
     "filter.groups": (("search", "search.resource"), ("subscribe", None), ("manage", "manage.workflow")),
-    "filter.test": (("search", "search.resource"), ("subscribe", None)),
     "site.list": (("search", "search.resource"), ("subscribe", None), ("manage", "manage.site")),
     # 订阅
     "subscription.add": (("subscribe", None),),
