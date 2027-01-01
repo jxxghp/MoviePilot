@@ -21,6 +21,7 @@ from app.application.mediaserver import (
 )
 from app.application.playback import sanitize_client_header_value
 from app.modules._base.mediaserver import emby_bound_user_id, emby_latest_watch_state, iter_emby_items
+from app.runtime.client_ip import get_client_ip
 from app.runtime.log import logger
 from app.schemas.mediaserver import (
     MediaServerBrowseIndexQuery,
@@ -168,6 +169,11 @@ def emby_build_auth_headers(
     headers = {"Authorization": header_value}
     if server_type != "jellyfin":
         headers["X-Emby-Authorization"] = header_value
+    # 上游媒体服务器（或其前面的反向代理）需要 X-Forwarded-For 才能得知真实客户端来源 IP，
+    # 否则会话与播放统计里只能看到 MoviePilot 后端自身的地址。
+    client_ip = get_client_ip()
+    if client_ip:
+        headers["X-Forwarded-For"] = client_ip
     return headers
 
 

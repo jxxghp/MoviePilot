@@ -1005,8 +1005,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 12146,
-  "edge_sha256": "f1e5d1eca014c2669b3ba41fdb6e7cfcabd340576c77b6492c463374532569ee",
+  "edge_count": 12150,
+  "edge_sha256": "95664759328b3bdaef37926631115053d52a20be89b40d0a25803c6667681d03",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -1384,6 +1384,8 @@
     "app.adapters.system.workers.runner -> app.runtime.settings",
     "app.adapters.system.workers.runner -> app.runtime.workers",
     "app.adapters.system.workers.runner -> app.runtime.workers.manager",
+    "app.adapters.web.client_ip -> app.runtime",
+    "app.adapters.web.client_ip -> app.runtime.client_ip",
     "app.adapters.web.correlation -> app.runtime",
     "app.adapters.web.correlation -> app.runtime.correlation",
     "app.adapters.web.health -> app.runtime",
@@ -8577,6 +8579,7 @@
     "app.factory -> app.adapters.observability",
     "app.factory -> app.adapters.observability.otel",
     "app.factory -> app.adapters.web",
+    "app.factory -> app.adapters.web.client_ip",
     "app.factory -> app.adapters.web.correlation",
     "app.factory -> app.adapters.web.docs",
     "app.factory -> app.adapters.web.health",
@@ -8679,6 +8682,7 @@
     "app.modules._base.embybrowse -> app.modules._base",
     "app.modules._base.embybrowse -> app.modules._base.mediaserver",
     "app.modules._base.embybrowse -> app.runtime",
+    "app.modules._base.embybrowse -> app.runtime.client_ip",
     "app.modules._base.embybrowse -> app.runtime.log",
     "app.modules._base.embybrowse -> app.schemas",
     "app.modules._base.embybrowse -> app.schemas.mediaserver",
@@ -13155,7 +13159,7 @@
     "app.workflow.storage -> app.schemas.file",
     "app.workflow.storage -> app.schemas.workflow"
   ],
-  "module_count": 1349,
+  "module_count": 1351,
   "modules": [
     "app",
     "app.adapters",
@@ -13237,6 +13241,7 @@
     "app.adapters.system.workers.protocol",
     "app.adapters.system.workers.runner",
     "app.adapters.web",
+    "app.adapters.web.client_ip",
     "app.adapters.web.correlation",
     "app.adapters.web.docs",
     "app.adapters.web.health",
@@ -14241,6 +14246,7 @@
     "app.runtime.capabilities.model",
     "app.runtime.capabilities.registry",
     "app.runtime.capabilities.runtime",
+    "app.runtime.client_ip",
     "app.runtime.coalesce",
     "app.runtime.compat",
     "app.runtime.compat.diagnostics",
