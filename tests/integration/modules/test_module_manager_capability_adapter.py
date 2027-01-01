@@ -1303,7 +1303,7 @@ def test_default_modulelist_does_not_import_unconfigured_provider_sdks(
     tmp_path: Path,
 ) -> None:
     """
-    默认配置下构造 Manager 和查询模块列表都不能拉起重量 provider SDK。
+    默认配置下模块目录保持轻量，核心媒体模块提供只读信息并服从音乐总开关。
     """
     project_root = Path(__file__).parents[3]
     code = """
@@ -1331,9 +1331,22 @@ manager = ModuleManager()
 assert len(manager.list_specs()) == 43
 assert manager.get_specs() == manager.list_specs()
 
-from app.api.endpoints.module import modulelist
+from app.api.endpoints.module import module_catalog, modulelist
 response = modulelist(None)
 assert len(response.data["modules"]) == 18
+
+catalog = {item["id"]: item for item in module_catalog(None).data["modules"]}
+for module_id, name, subtype in (
+    ("TheMovieDbModule", "TheMovieDb", "TMDB"),
+    ("MusicBrainzModule", "MusicBrainz", "MusicBrainz"),
+):
+    item = catalog[module_id]
+    assert item["name"] == name and item["subtype"] == subtype
+    assert item["type"] == "mediarecognize" and item["description_i18n"]
+    assert item["option_value"] is None
+assert catalog["TheMovieDbModule"]["active"]
+settings.MUSIC_ENABLE = False
+assert not {item["id"]: item for item in module_catalog(None).data["modules"]}["MusicBrainzModule"]["active"]
 
 switchable_ids = {spec.id for spec in manager.list_switchable_specs()}
 assert {

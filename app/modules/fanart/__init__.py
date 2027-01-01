@@ -13,6 +13,7 @@ from urllib.parse import quote, urlsplit
 from cachetools import TTLCache
 
 from app.adapters.network.http import AsyncRequestUtils, RequestUtils
+from app.domain.artwork import preferred_artwork_candidates, season_artwork_prefix
 from app.domain.context import MediaInfo
 from app.modules import _ModuleBase
 from app.runtime.cache import AsyncCacheControls, CacheControls, cached
@@ -40,7 +41,7 @@ class FanartModule(_ModuleBase):
     从 Fanart 补充媒体展示图片，并生成媒体服务器兼容的刮削图片清单。
 
     电影使用 TMDB 标识，电视剧优先使用 TVDB 标识，缺失时回退使用 TMDB 标识。
-    普通图片按语言偏好和点赞数选择，季图片按季号取服务端首次提供的同名资源，不支持分集图片。
+    主媒体和每季分别按语言偏好和点赞数选图，不支持分集图片。
     """
 
     # 保护缺图告警去重缓存的并发读写：`cachetools.TTLCache` 非线程安全，
@@ -176,6 +177,8 @@ class FanartModule(_ModuleBase):
         mediainfo: MediaInfo,
         season: Optional[int] = None,
         episode: Optional[int] = None,
+        *,
+        artwork_preferences: Optional[dict[str, str | bool]] = None,
     ) -> Optional[dict[str, Any]]:
         """
         查询媒体级或指定季的图片清单。
@@ -183,12 +186,15 @@ class FanartModule(_ModuleBase):
         :param mediainfo: 含来源标识的统一媒体信息
         :param season: 指定季号；None 包含媒体级及所有季图片
         :param episode: 分集图片请求，非 None 时直接返回 None
+        :param artwork_preferences: 电影和整剧的候选图筛选偏好
         :return: 图片文件名与下载 URL 映射；模块关闭、缺少身份或没有图片时为 None
         """
         if episode is not None:
             # Fanart 没有集图片
             return None
-        return self.__obtain_fanart_images(mediainfo=mediainfo, season=season)
+        return self.__obtain_fanart_images(
+            mediainfo=mediainfo, season=season, artwork_preferences=artwork_preferences,
+        )
 
     def __obtain_fanart_images(
         self,
@@ -196,9 +202,16 @@ class FanartModule(_ModuleBase):
         season: Optional[int] = None,
         *,
         image_languages: Optional[dict[str, str]] = None,
+        artwork_preferences: Optional[dict[str, str | bool]] = None,
     ) -> Optional[dict[str, Any]]:
         """
         获取 Fanart 图片并转换为刮削图片名称。
+
+        :param mediainfo: 含来源标识的统一媒体信息
+        :param season: 指定季号，省略时包含媒体级图片
+        :param image_languages: 展示图语言回填表
+        :param artwork_preferences: 刮削时的候选筛选偏好
+        :return: 按文件名索引的图片地址，未取得图片时返回 None
         """
         query = self.__fanart_query(mediainfo=mediainfo)
         if not query:
@@ -212,6 +225,7 @@ class FanartModule(_ModuleBase):
             query=query,
             key_token=key_token,
             image_languages=image_languages,
+            artwork_preferences=artwork_preferences,
         )
 
     async def __async_obtain_fanart_images(
@@ -347,11 +361,12 @@ class FanartModule(_ModuleBase):
         query: Optional[Tuple[MediaType, Union[str, int], str]] = None,
         key_token: Optional[str] = None,
         image_languages: Optional[dict[str, str]] = None,
+        artwork_preferences: Optional[dict[str, str | bool]] = None,
     ) -> Optional[dict[str, Any]]:
         """
         把服务端图片类型转换为刮削文件名，并筛选所需季号。
 
-        季图片中同名文件只保留首次出现的地址，特别篇使用 season-specials 前缀。
+        季图片按季号独立选图，特别篇使用 season-specials 前缀。
         同一媒体在缺图缓存有效期内仅输出一次告警，避免逐集整理或刮削时重复刷屏。
 
         :param mediainfo: 用于失败日志与去重键的媒体信息
@@ -359,6 +374,8 @@ class FanartModule(_ModuleBase):
         :param season: 指定季号；None 同时保留媒体级与所有季图片
         :param query: 已解析的 ``(media_type, queryid, source)`` 查询参数，缺省时从 ``mediainfo`` 推导
         :param key_token: API Key 指纹，缺省时按当前运行时配置计算
+        :param image_languages: 展示图语言回填表，省略时按刮削语言顺序选图
+        :param artwork_preferences: 仅应用于刮削的电影和整剧普通图片
         :return: 文件名到 URL 的映射；响应失败或没有可用图片时为 None
         """
         warning_key = self.__missing_warning_key(
@@ -386,37 +403,45 @@ class FanartModule(_ModuleBase):
             ):
                 continue
 
-            image_name = self.__name(name)
-            if image_name.startswith("season"):
-                image_type = image_name[6:]
-                # 季图片，图片格式seasonxx-xxxx/season-specials-xxxx
-                for image_obj in images:
-                    image_season = image_obj.get("season")
-                    if image_season is not None:
-                        if season is not None and str(image_season) != str(season):
-                            continue
-                        if image_season == "0":
-                            season_image = f"season-specials-{image_type}"
-                        else:
-                            season_image = (
-                                f"season{str(image_season).rjust(2, '0')}-{image_type}"
-                            )
-                        if image_url := image_obj.get("url"):
-                            filename = f"{season_image}{self.__image_suffix(image_url)}"
-                            ret.setdefault(
-                                filename,
-                                self.__normalize_image_url(image_url, image_proxy),
-                            )
-            else:
-                if season is not None:
-                    continue
-                image_obj = self.__pick_best_image(images)
-                if image_url := image_obj.get("url"):
-                    filename = f"{image_name}{self.__image_suffix(image_url)}"
-                    ret[filename] = self.__normalize_image_url(image_url, image_proxy)
-                    self.__record_image_language(image_languages, filename, image_obj)
+            groups = self.__image_groups(self.__name(name), images, season)
+            for stem, candidates in groups.items():
+                if artwork_preferences and image_languages is None:
+                    kind = "backdrop" if stem == "fanart" else stem
+                    candidates = preferred_artwork_candidates(kind, candidates, artwork_preferences) or candidates
+                image_obj = self.__pick_best_image(candidates, for_display=image_languages is not None)
+                image_url = image_obj["url"]
+                filename = f"{stem}{self.__image_suffix(image_url)}"
+                ret[filename] = self.__normalize_image_url(image_url, image_proxy)
+                self.__record_image_language(image_languages, filename, image_obj)
 
         return ret or None
+
+    @staticmethod
+    def __image_groups(
+        name: str, images: list[dict[str, Any]], season: Optional[int]
+    ) -> dict[str, list[dict[str, Any]]]:
+        """
+        按图片类型和季号归集有地址的候选，特别篇使用 season-specials 前缀。
+
+        :param name: 转换后的图片类型名称
+        :param images: 同类型的原始记录
+        :param season: 指定季号，None 表示主媒体及所有季
+        :return: 以文件名主体为键的候选清单，同一季不同扩展名参与同一次选图
+        """
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for image in images:
+            if not isinstance(image, dict) or not isinstance(image.get("url"), str) or not image["url"].strip():
+                continue
+            stem = name
+            if name.startswith("season"):
+                number = str(image.get("season"))
+                if not number.isdecimal() or (season is not None and int(number) != season):
+                    continue
+                stem = season_artwork_prefix(int(number)) + name.removeprefix("season")
+            elif season is not None:
+                continue
+            groups.setdefault(stem, []).append(image)
+        return groups
 
     @staticmethod
     def __image_proxy() -> Optional[_FanartImageProxy]:
@@ -506,38 +531,29 @@ class FanartModule(_ModuleBase):
         return None
 
     @staticmethod
-    def __pick_best_image(_images: list[dict[str, Any]]) -> dict[str, Any]:
+    def __pick_best_image(images: list[dict[str, Any]], *, for_display: bool) -> dict[str, Any]:
         """
-        按配置语言顺序选择图片，再按点赞数从高到低选择。
+        按语言优先级和点赞数选图，保留缓存中原始记录的顺序。
 
-        配置语言无结果时依次回退中文、英文和全部图片。
-        回退到全部图片时会原地排序输入列表。
-
-        :param _images: 非空图片列表，候选需提供可转为整数的 likes 值
-        :return: 选中的原始图片记录
+        :param images: 同一类型和季号的非空候选列表
+        :param for_display: 展示图片优先界面语言，刮削图片优先用户配置的语言顺序
+        :return: 匹配最高优先级语言且点赞最多的记录，平票时取第一张
         """
         from app.runtime.localization import LocaleHelper
 
-        lang_env = get_runtime_setting('FANART_LANG')
-        preferred_langs: list[str] = []
         current_lang = LocaleHelper.get_current_locale().split("-")[0].strip().lower()
-        if current_lang:
-            preferred_langs.append(current_lang)
-        if lang_env:
-            for lang in (item.strip() for item in lang_env.split(",") if item.strip()):
-                if lang not in preferred_langs:
-                    preferred_langs.append(lang)
-        for fallback in ("zh", "en"):
-            if fallback not in preferred_langs:
-                preferred_langs.append(fallback)
-
-        for lang in preferred_langs:
-            lang_images = [img for img in _images if img.get("lang") == lang]
-            if lang_images:
-                lang_images.sort(key=lambda x: int(x.get("likes", 0)), reverse=True)
-                return lang_images[0]
-        _images.sort(key=lambda x: int(x.get("likes", 0)), reverse=True)
-        return _images[0]
+        configured = str(get_runtime_setting("FANART_LANG") or "").lower().split(",")
+        languages = [lang.strip() for lang in configured if lang.strip()]
+        if for_display:
+            languages.insert(0, current_lang)
+        else:
+            languages.append(current_lang)
+        languages.extend(("zh", "en"))
+        for lang in dict.fromkeys(languages):
+            matches = [image for image in images if image.get("lang") == lang]
+            if matches:
+                return max(matches, key=lambda image: int(image.get("likes") or 0))
+        return max(images, key=lambda image: int(image.get("likes") or 0))
 
     _FANART_NAME_MAP = {
         "showbackground": "fanart",
@@ -559,9 +575,6 @@ class FanartModule(_ModuleBase):
         "hdmovieclearart": "clearart",
         "cdart": "cdart",
         "moviedisc": "disc",
-        "seasonposter": "seasonposter",
-        "seasonthumb": "seasonthumb",
-        "seasonbanner": "seasonbanner",
     }
 
     @classmethod
@@ -569,7 +582,7 @@ class FanartModule(_ModuleBase):
         """
         转换Fanart图片的名字为媒体服务器兼容名称。
         """
-        return cls._FANART_NAME_MAP.get(fanart_name.lower(), fanart_name)
+        return cls._FANART_NAME_MAP.get(fanart_name.lower(), fanart_name.lower())
 
     @staticmethod
     def __image_suffix(image_url: str) -> str:
