@@ -1005,8 +1005,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 12154,
-  "edge_sha256": "eac038000595a7e741055c7638d6679edb3f7a686f5cb733401838974fb4ea85",
+  "edge_count": 12157,
+  "edge_sha256": "eada6532c91e54207db3661264d3eed3b8ba44183e3002172de0b70868c729f1",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -3193,6 +3193,7 @@
     "app.api.endpoints.media -> app.application.classification",
     "app.api.endpoints.media -> app.application.classification.runtime",
     "app.api.endpoints.media -> app.application.configuration",
+    "app.api.endpoints.media -> app.application.mediaserver",
     "app.api.endpoints.media -> app.application.module",
     "app.api.endpoints.media -> app.application.plugin",
     "app.api.endpoints.media -> app.application.plugin.runtime",
@@ -4426,6 +4427,7 @@
     "app.application.maintenance -> app.runtime",
     "app.application.maintenance -> app.runtime.log",
     "app.application.mediaserver -> app.application",
+    "app.application.mediaserver -> app.application.configuration",
     "app.application.mediaserver -> app.application.service",
     "app.application.mediaserver -> app.domain",
     "app.application.mediaserver -> app.domain.context",
@@ -6183,6 +6185,7 @@
     "app.chain.mediaserver -> app.runtime.features",
     "app.chain.mediaserver -> app.runtime.gc",
     "app.chain.mediaserver -> app.runtime.log",
+    "app.chain.mediaserver -> app.runtime.reload",
     "app.chain.mediaserver -> app.runtime.stop",
     "app.chain.mediaserver -> app.runtime.thread",
     "app.chain.mediaserver -> app.schemas",
