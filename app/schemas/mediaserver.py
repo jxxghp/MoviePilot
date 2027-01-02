@@ -878,6 +878,7 @@ class MediaServerPlayItem(BaseModel):
     server_id: Optional[str] = Field(default=None, description="媒体服务器 ID")
     title: Optional[str] = Field(default=None, description="标题")
     subtitle: Optional[str] = Field(default=None, description="副标题")
+    overview: Optional[str] = Field(default=None, exclude_if=lambda value: value is None, description="剧情或条目简介")
     year: Optional[Union[str, int]] = Field(default=None, description="发行年份")
     type: Optional[str] = Field(default=None, description="类型标识")
     item_type: Optional[str] = Field(default=None, description="媒体服务器条目范围：Movie、Series、Season、Episode 等")
@@ -886,6 +887,12 @@ class MediaServerPlayItem(BaseModel):
         default=None, ge=0, description="当前用户在该剧集或季内已有且未看的集数；未知时为 None，不表示缺集数"
     )
     image: Optional[str] = Field(default=None, description="图片")
+    backdrop: Optional[str] = Field(
+        default=None, exclude_if=lambda value: value is None, description="横向背景图或剧照地址"
+    )
+    genres: Optional[List[str]] = Field(
+        default=None, exclude_if=lambda value: value is None, description="流派分类标签"
+    )
     link: Optional[str] = Field(default=None, description="链接")
     percent: Optional[float] = Field(default=None, description="播放进度百分比")
     BackdropImageTags: Optional[List[str]] = Field(default_factory=list, description="背景图的服务端图片标签")
