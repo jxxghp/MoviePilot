@@ -806,19 +806,47 @@ def test_incomplete_files_are_reported_relative_to_content_path(selected_downloa
     assert admitted.incomplete_files == ["Show.S01E06.mkv", "Show.S01E07.mkv"]
 
 
+@pytest.mark.parametrize("names,incomplete", [
+    ([f"/{name}" for name in _SEASON], ["Show.S01E06.mkv", "Show.S01E07.mkv"]),
+    (list(_SEASON), ["Show.S01E06.mkv", "Show.S01E07.mkv"]),
+    # 种子里还有与任务同名的目录：所有文件名按同一种方式换算，不能把它当成任务目录。
+    ([_SEASON[0], f"Show.S01/{_SEASON[1]}", _SEASON[2]], ["Show.S01/Show.S01E06.mkv", "Show.S01E07.mkv"]),
+], ids=["leading-slash", "torrent-root", "same-named-folder"])
+def test_flat_torrent_names_map_onto_created_content_dir(selected_downloader, names, incomplete) -> None:
+    """
+    平铺季包的文件在种子根目录：qBittorrent 会按种子名创建任务目录，但文件列表里的 name 不带该目录，还可能带前导斜杠。
+    只勾选部分集时，未完成文件仍应换算为相对任务内容路径，整理轮询才能跳过残缺文件并入库已完成的集。
+    """
+    module, server, _content, torrent_hash = selected_downloader
+    existing_task(module, server, torrent_hash, names, wanted={0}, completed={0})
+
+    (admitted,) = _admit(
+        module, server, torrent_hash, selected_size=42, save_path="/downloads", content_path="/downloads/Show.S01",
+    )
+
+    assert admitted.incomplete_files == incomplete
+
+
 @pytest.mark.parametrize("mapping,expected_path", [
     (None, "/data/Show.S01"),
     # 只把季包目录映射到远程存储，保存目录不在映射范围内：映射后的两者没有共同前缀，必须按原始路径换算。
     ([("smb:/incoming/Show.S01", "/data/Show.S01")], "smb:/incoming/Show.S01"),
 ], ids=["unmapped", "content-dir-only-mapping"])
+@pytest.mark.parametrize("file_names", [
+    [f"Show.S01/{name}" for name in _SEASON],
+    [f"/{name}" for name in _SEASON],
+], ids=["with-folder", "flat-leading-slash"])
 @pytest.mark.parametrize("selected_downloader", [QbittorrentModule], indirect=True)
-def test_qbittorrent_transfer_polling_attaches_incomplete_files(selected_downloader, mapping, expected_path) -> None:
+def test_qbittorrent_transfer_polling_attaches_incomplete_files(
+        selected_downloader, mapping, expected_path, file_names,
+) -> None:
     """
     qBittorrent 整理轮询查到只选中部分文件的已完成任务（size 小于 total_size）时，经逐文件准入附上未下载完成的文件，
     路径相对任务内容路径；路径映射只覆盖内容目录时也一样，已下完的 E05 照常进入整理。
+    平铺季包的 files 接口可能返回不带任务目录、带前导斜杠的 name，同样要换算到内容路径下。
     """
     module, server, _content, torrent_hash = selected_downloader
-    existing_task(module, server, torrent_hash, [f"Show.S01/{name}" for name in _SEASON], wanted={0}, completed={0})
+    existing_task(module, server, torrent_hash, file_names, wanted={0}, completed={0})
     server.get_completed_torrents.return_value = [{
         "hash": torrent_hash, "name": "Show.S01", "save_path": "/data", "content_path": "/data/Show.S01",
         "total_size": 126, "size": 42, "completed": 42, "tags": "MOVIEPILOT", "progress": 1, "state": "pausedUP",
@@ -843,6 +871,19 @@ def test_incomplete_files_outside_content_path_wait_for_next_round(selected_down
     existing_task(module, server, torrent_hash, _SEASON, wanted={0}, completed={0})
 
     assert _admit(module, server, torrent_hash, selected_size=42, save_path=save_path) == []
+
+
+def test_content_left_in_temp_dir_waits_for_next_round(selected_downloader) -> None:
+    """
+    qBittorrent 没能把文件移出保存目录下的临时目录时，任务仍显示已完成，内容路径却还在临时目录里：文件名对不上内容路径，
+    本轮不交给整理，不能把残缺文件当成正常剧集入库。
+    """
+    module, server, _content, torrent_hash = selected_downloader
+    existing_task(module, server, torrent_hash, [f"Show.S01/{name}" for name in _SEASON], wanted={0}, completed={0})
+
+    assert _admit(
+        module, server, torrent_hash, selected_size=42, save_path="/downloads", content_path="/downloads/temp/Show.S01",
+    ) == []
 
 
 def test_fully_selected_task_needs_no_file_check(selected_downloader) -> None:
