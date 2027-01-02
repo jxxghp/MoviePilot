@@ -124,9 +124,11 @@ class MediaServerItem(Base):
     @classmethod
     def delete_excluded_servers(cls, db: Session, servers: List[str]) -> int:
         """
-        在调用方事务中删除不属于启用服务器的条目。
+        在调用方事务中删除不属于启用服务器的外部缓存条目，保留内置本地媒体库投影。
         """
-        statement = delete(cls)
+        statement = delete(cls).where(
+            or_(cls.server.is_(None), cls.server != LOCAL_MEDIA_SERVER)
+        )
         if servers:
             statement = statement.where(
                 or_(cls.server.is_(None), ~cls.server.in_(servers))

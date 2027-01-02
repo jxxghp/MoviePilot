@@ -478,8 +478,12 @@ class SystemService:
             SystemConfigKey.UserFilterRuleGroups.value,
             SystemConfigKey.CustomFilterRules.value,
         }
-        if key not in rule_definition_keys and isinstance(value, list):
-            value = list(filter(None, value)) or None
+        if isinstance(value, list):
+            if key == SystemConfigKey.MediaServers.value:
+                # 保留显式清空后的空列表，避免与“未配置键”混淆导致旧外部缓存继续参与命中
+                value = list(filter(None, value))
+            elif key not in rule_definition_keys:
+                value = list(filter(None, value)) or None
         try:
             with self._plugin_mutation(key):
                 event_value: JsonData = value

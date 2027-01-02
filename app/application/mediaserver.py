@@ -1210,7 +1210,8 @@ def get_enabled_external_mediaservers() -> Optional[frozenset[str]]:
             if conf.enabled and conf.name and conf.name != LOCAL_MEDIA_SERVER
         )
     try:
-        raw = get_configured_system_config().get(SystemConfigKey.MediaServers)
+        config = get_configured_system_config()
+        raw = config.get(SystemConfigKey.MediaServers)
     except RuntimeError:
         return None
     if isinstance(raw, list):
@@ -1222,4 +1223,14 @@ def get_enabled_external_mediaservers() -> Optional[frozenset[str]]:
             and item.get("name")
             and str(item["name"]) != LOCAL_MEDIA_SERVER
         )
+    if raw is None:
+        all_getter = getattr(config, "all", None)
+        if callable(all_getter):
+            try:
+                all_values = all_getter()
+            except RuntimeError:
+                all_values = None
+            if isinstance(all_values, dict) and SystemConfigKey.MediaServers.value in all_values:
+                # 历史版本将清空后的 MediaServers 落盘为 None；键已存在即代表所有外部服务器已清空
+                return frozenset()
     return None

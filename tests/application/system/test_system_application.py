@@ -475,6 +475,23 @@ async def test_update_setting_rejects_malformed_current_rule_snapshot() -> None:
     dependencies.events.publish.assert_not_awaited()
 
 
+@pytest.mark.anyio
+async def test_update_setting_preserves_empty_media_servers_list() -> None:
+    """
+    清空外部媒体服务器列表时必须保留空列表，避免退化为 None 后放行旧缓存。
+    """
+    service, dependencies = _build_service()
+    dependencies.settings.contains.return_value = False
+
+    result = await service.update_setting(SystemConfigKey.MediaServers.value, [])
+
+    assert result.success is True
+    dependencies.system_config.async_set_with_normalized_value.assert_awaited_once_with(
+        SystemConfigKey.MediaServers.value,
+        [],
+    )
+
+
 def test_system_control_operations_cover_supported_and_rejected_paths() -> None:
     """
     重启与开发更新必须同时校验模式和受管运行环境。

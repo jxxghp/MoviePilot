@@ -559,3 +559,29 @@ async def test_disabled_external_server_is_skipped_and_falls_back_to_local_libra
         )
     assert resp_plex.success is True
     assert resp_plex.data == {"item": {"id": "plex-888", "server": "Plex"}}
+
+    # 清空外部服务器（MediaServers 为 None 或 []）时仍须过滤旧外部缓存且清理不误删本地媒体库投影
+    class _ClearedConfig:
+        def get(self, key):
+            return None
+
+        def all(self):
+            return {"MediaServers": None}
+
+    monkeypatch.setattr("app.application.mediaserver.get_mediaserver_configs", lambda include_disabled=False: [])
+    monkeypatch.setattr("app.application.mediaserver.get_configured_system_config", lambda: _ClearedConfig())
+    rows_cleared = await _read(query_items, actor)
+    assert (rows_cleared[0].server, rows_cleared[0].item_id) == (LOCAL_MEDIA_SERVER, "local-999")
+    assert (rows_cleared[1].server, rows_cleared[1].item_id) == (None, None)
+
+    db.add(
+        MediaServerItem(
+            server=LOCAL_MEDIA_SERVER, item_id="local-proj-1", media_source="themoviedb", media_id="999",
+            title="饥饿游戏：收获日出", year="2026", item_type="电影",
+        )
+    )
+    deleted = MediaServerOper().delete_excluded_servers([])
+    assert deleted == 2
+    assert MediaServerOper().exists(
+        media_source=MediaSource.TMDB, media_id="999", mtype="电影", server=LOCAL_MEDIA_SERVER
+    ) is not None
