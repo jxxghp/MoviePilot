@@ -91,6 +91,7 @@ def create_access_token(
     agent_operation: Optional[str] = None,
     agent_method: Optional[str] = None,
     agent_path: Optional[str] = None,
+    mcp_key_scoped: bool = False,
 ) -> str:
     """
     创建带身份、权限等级和用途声明的 JWT 访问令牌。
@@ -110,6 +111,7 @@ def create_access_token(
     :param agent_operation: 已通过授权检查的受控操作
     :param agent_method: 当前 API 请求的固定方法
     :param agent_path: 当前 API 请求的固定路径
+    :param mcp_key_scoped: 是否为个人 MCP 密钥受限会话签发的降权内部令牌
     :return: 已签名的 JWT 字符串
     :raises ValueError: 自定义有效期不是正数
     """
@@ -148,6 +150,8 @@ def create_access_token(
             raise ValueError("渠道凭据必须限定到一次受控 API 操作")
         payload.update(agent_authorization_id=agent_authorization_id, agent_operation=agent_operation,
                        agent_method=agent_method, agent_path=agent_path)
+    if mcp_key_scoped:
+        payload["mcp_key_scoped"] = True
     encoded: str = jwt.encode(payload, secret_key, algorithm=ALGORITHM)
     return encoded
 
