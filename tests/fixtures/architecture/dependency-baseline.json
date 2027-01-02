@@ -1005,8 +1005,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 12157,
-  "edge_sha256": "eada6532c91e54207db3661264d3eed3b8ba44183e3002172de0b70868c729f1",
+  "edge_count": 12160,
+  "edge_sha256": "fe7b4842e5255b4d2a5ae32f8eb86930eac4d38f3561664a6d0b556f18262acd",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -4931,6 +4931,9 @@
     "app.application.plugin.market -> app.application",
     "app.application.plugin.market -> app.application.plugin",
     "app.application.plugin.market -> app.application.plugin.rating",
+    "app.application.plugin.market -> app.runtime",
+    "app.application.plugin.market -> app.runtime.log",
+    "app.application.plugin.market -> app.runtime.tasks",
     "app.application.plugin.market -> app.schemas",
     "app.application.plugin.market -> app.schemas.plugin",
     "app.application.plugin.market -> app.schemas.pluginmarket",

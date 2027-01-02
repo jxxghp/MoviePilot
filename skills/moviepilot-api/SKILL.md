@@ -1,6 +1,6 @@
 ---
 name: moviepilot-api
-version: 93
+version: 94
 description: >-
   Use this skill for MoviePilot product operations such as media search, torrent
   search, downloads, subscriptions, library checks, sites, storage, workflows,
@@ -498,8 +498,12 @@ The UI resolves missing links through the admin REST endpoint
 without installing the plugin. This endpoint does not add an Agent operation.
 
 The administrator UI uses GET /api/v1/plugin/market/page for paged display.
-It returns items, total, revision, stale and first-page options. Restart at page one
-when the revision changes. Keep using plugin.market for the existing MCP operation.
+It returns items, total, revision, stale, refreshing and first-page options.
+When an expired snapshot exists, it returns the persisted page immediately with
+`refreshing=true` and refreshes in the background; clients may pass `wait=true`
+to wait for the in-flight refresh and silently reload the new revision. Restart
+at page one when the revision changes. Keep using plugin.market for the existing
+MCP operation.
 
 For installed plugins with a bound source, `plugin.market` only lists an update
 when that repository has a newer version. A higher version in another repository

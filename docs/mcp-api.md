@@ -141,9 +141,10 @@ Server 使用独立 SQL 表长期保存关系，不属于识别缓存清理范�
 view 支持 available（默认）、all 和 updates。keyword 匹配插件标识、名称、描述、作者与标签，
 author、label、repo 可重复传入，组内任一匹配，组间同时匹配。本地仓库用 local:// 表示。
 sort_by 支持 count、average_rating、plugin_name、plugin_author、repo_url、add_time、latest 和 default。
-返回 items、total、revision 和 stale。首屏 options 包含 authors、labels、repos 和独立的 updates。
-revision 变化时从首页重查。refresh 重新投影当前索引，force 重新拉取上游。刷新失败时优先使用
-同一配置下的持久化快照并标记 stale。安装与来源选择仍使用实时库存。原 plugin.market 契约保持不变。
+返回 items、total、revision、stale 和 refreshing。首屏 options 包含 authors、labels、repos 和独立的 updates。
+revision 变化时从首页重查。已有持久化快照过期后先返回旧快照并标记 refreshing，同时在后台单飞刷新，
+客户端可通过 wait=true 等待本轮刷新完成再静默更新；数据库无可用快照、refresh 重新投影或 force
+重新拉取上游时仍等待刷新完成。刷新失败时优先使用同一配置下的持久化快照并标记 stale。安装与来源选择仍使用实时库存。原 plugin.market 契约保持不变。
 
 ### 插件安装前说明入口
 
