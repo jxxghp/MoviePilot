@@ -1,30 +1,52 @@
 # 通用核心与平台实现边界
 
-导航：[设计](design.md) · [计划](plan.md) · [任务](tasks.md) · [验证](validation.md)
+[渠道设计](design.md) · [内置平台](builtin-platforms.md) · [SDK 与兼容](sdk-boundaries.md)
 
-## 来源核对
+## 四类身份与入口信任
 
-以下保留既有问题与本次新增耦合的来源归因。当前实现、调用者、PR 与准确修订由 [源码索引](source-index.json) 固定；历史审查入口不替代当前源码。
-
-| 调整前位置 | 来源与实际职责问题 | 调整后 owner |
+| 概念 | 事实来源与职责 | 不承担的职责 |
 | --- | --- | --- |
-| `domain/authorization.py:channel_actor_ids` | QQ/VoceChat 前缀解释在官方基线已存在，非本次 PR 新增；领域混入平台个人/群组协议 | 模块 `channel.py:actor` 产生规范事实，领域只验证 `ChannelActor.kind` 和标识 |
-| `db/oper/authorization.py:find` | 本次 PR 新增逐行解析入参，查询行为依赖数据库行的平台值 | 应用入口解析一次；仓储接收候选身份元组，限定连接并拒绝多匹配 |
-| 通用 `InteractionPolicy.command_guild_id` | 本次新增 Discord 命令注册字段泄漏到公共结构与共享前端 | `platform_options`；Discord 拥有校验、运行态投影及旧字段兼容，独立表单扩展 |
-| `channel/rules.py` | 本次新增平台地址正则、前缀编码、默认收件人解释 | 模块目标能力、`validate_target`、`bound_address`、`address_message`；公共层只处理规则/受众/时间/去重 |
-| `channel/catalog.py`、`settings.py` | 本次新增平台能力、模式、凭据和可编辑字段分支 | 模块扩展；应用保留 revision、事务、同账号轮换比较、脱敏投影编排 |
-| `startup/initializers/modules.py` | 本次新增平台诊断与 ClawBot 缓存实现 | 模块 `probe_identity`、`reconcile`、`manage`；启动层仅分组与受管线程生命周期 |
-| `messaging/attachment.py` | 本次新增 Slack 原图/按钮特殊分段 | Slack `split_notification`；公共组合层随后分配稳定分段序号 |
-| `chain/message.py` | 本次新增对所有平台统一去 `group:`；附件 URI 分派大部分为上游既有，逐调用核对后一起收敛 | 平台 `conversation` 和 `attachment_reference`；Chain 执行既有模块下载 ABI 与通用 HTTP/data 编码 |
-| 共享设置/规则弹窗 | 本次新增固定平台列表与 Discord/Slack/VoceChat 等判断 | 后端 `providers`/`capabilities`、平台连接表单、按扩展键加载的交互组件 |
+| provider | 既有模块清单 selector 的协议 owner，负责主体、地址、凭据与平台配置 | 不授予角色、审批状态或业务权限 |
+| 传输类型 | `NotificationChannel` 保留内置名字和值；`platform:<标识>` 表达独立扩展类型，供消息和模块分派 | 类型可解析不等于已注册、已启用或已认证；不能把 Web/WebAgent 当成外部平台 |
+| 连接身份 | 宿主创建的连接 ID 与不可变 identity_namespace，保存配置、授权、会话及投递归属 | 显示名称/source 可修改，不能作为入口认证凭据 |
+| 入口信任来源 | SDK 先验证自身连接协议；宿主按连接找到 provider 和模块 ID，固定宿主 parser，创建私有 AdmissionProof | 报文中的 provider/channel/connection_id 或能力描述不能生成信任 |
 
-不把平台名出现在说明、分享格式中的 provider 比较、正式升级快照或合法注册代码判定为违规。平台扩展是事实来源，不能批准成员、提升角色或决定业务数据所有者。
+扩展传输标识使用小写命名空间格式，标识本体 1–55 字符，总长不超过现有授权表 64 字符，不新增数据库迁移。OpenAPI 同时描述内置值和扩展格式。内置值、插件消息和既有持久化编码保持兼容。解析扩展类型不会把它加入内置成员迭代清单，也不会自动登记平台。
+
+扩展解析返回不写入全局枚举映射的值对象，批量外部标识不会永久增长进程级缓存。同值的 `NotificationChannel` 对象保持相等和相同哈希，支持 JSON、复制和 pickle 往返及字典键；内置成员继续保持原单例和名称哈希，字符串不等于枚举。平台能力仍由既有模块清单显式注册，连接 owner 和独立授权照常复核；解析合法标识不产生平台、连接或权限。
+
+不同 provider 可以共用传输类型。连接中的 provider 确定身份解析 owner；授权、申请、审批、账号关联、历史读取、任务复核、私聊和分段均使用已有连接上下文。只有无连接上下文的旧兼容函数才按传输类型查找；遇到多个候选时拒绝猜测。设置中连接名称唯一仍是宿主统一配置政策，不是平台身份或信任来源。
 
 ## 公共契约与注册
 
 复用既有 `CapabilityRegistry` 与各模块 `capability.toml`：`metadata.channel_extension` 指向本模块 `channel:<Class>`，`channel_interaction` 只声明机器人入口。清单校验拒绝跨模块实现、非法扩展和非布尔声明。`ModuleChannelCatalog` 是同一注册表的只读投影，不维护另一套模块激活状态。目录在首次使用时装配并缓存纯清单，不持有凭据、客户端或成员权限。
 
 应用端口位于 `app/application/messaging/channel/platform.py`，包根仅为精确懒门面，模块的无状态模板位于 `app/modules/_base/channel.py`；模板没有平台名称或协议分支。新增平台只在模块目录提供实现、清单和必要的专属表单。规范身份模型和仓储查询不随平台变化。`MessageAttachmentRead` 描述既有模块方法和参数，不增加第二种调度器；旧 `download_*` 方法与插件接口保留。
+
+枚举目录时不创建 SDK 客户端或发起网络请求。平台通过 `ChannelPlatform` 提供身份、地址、凭据和诊断能力，`ChannelActor` 表达规范个人主体与可证明别名。仓储只接收应用层已经解析的候选身份，限定连接查询并拒绝多匹配。
+
+## 统一政策与平台约束
+
+| 宿主统一政策 | 所属平台的协议约束 |
+| --- | --- |
+| 只有明确连接和个人主体才能强制私聊，清除群组/线程/编辑上下文，禁止失败后回退广播，必须确认结果 | 私聊地址正则、个人/群组前后缀、单个用户编码 |
+| 审批、角色、业务范围、归属、撤权与 namespace 复核 | 从已认证协议产生个人、会话和线程事实 |
+| 通用令牌编辑接口的 32–256 字符输入要求和敏感值不回填；旧配置导入不会据此被重新归类为可信 | 专属配置键、平台密钥格式、凭据核验接口与更严格约束 |
+| 通知受众、时间、Outbox 冻结清单和重试规则 | 地址编码、原生附件与历史分段的格式要求 |
+
+通用 DTO 不再用 VoceChat、Telegram 或飞书专属说明解释通用入站令牌及消息格式提示。公开兼容字段仍保留，实际格式校验由模块执行；历史通知开关 DTO 和固定迁移的旧平台字段属于显式兼容边界，不用来描述新平台能力。
+
+## 实现入口
+
+| 维护内容 | 代码位置与约束 |
+| --- | --- |
+| 传输类型与注册 | [传输编码](../../app/schemas/types.py)与[注册适配](../../app/runtime/extensions/module/adapter.py)保留内置声明，按清单增量注册扩展 |
+| 身份与授权 | [平台端口](../../app/application/messaging/channel/platform.py)提供协议事实，[授权服务](../../app/application/security/authorization.py)复核连接、成员与业务权限 |
+| 入站分派 | [消息入口](../../app/chain/message.py)通过[模块分派器](../../app/runtime/extensions/module/dispatcher.py)固定连接所属宿主模块的解析器 |
+| 配置和生命周期 | [启动层](../../app/startup/initializers/modules.py)按已保存的连接定位模块。模块在[平台模板](../../app/modules/_base/channel.py)上实现 `probe_identity`、`reconcile` 和 `manage`，负责凭据诊断与缓存管理 |
+| 目标和分段 | 模块通过 `validate_target`、`bound_address`、`address_message` 校验和编码目标。Slack 使用 `split_notification` 处理原图和按钮，公共组合层分配稳定序号 |
+| 会话与附件 | 模块通过 `conversation` 和 `attachment_reference` 解释会话及附件。Agent 可回退到通用文本渲染，渲染能力不参与授权 |
+| 设置界面 | 通用表单读取 `providers` 和 `capabilities`，平台专属表单按扩展键加载 |
 
 ## 完整调用链
 
@@ -33,7 +55,7 @@ flowchart TD
     A[平台 SDK 或 HTTP 回调] --> B[所属模块验证协议/凭据并解析个人与会话]
     B --> C[宿主私有 AdmissionProof 与事件去重]
     C --> D[MessageChain 保留连接/群组/线程上下文]
-    D --> E[授权应用服务：平台 actor 与 conversation 规范化]
+    D --> E[授权应用服务：平台 actor 与 `conversation` 规范化]
     E --> F[纯领域校验个人主体、审批、范围、版本与归属]
     F --> G[UoW / Adapter / Oper：连接内规范候选身份与别名冲突查询]
     G --> H[当前账号权限与业务用例再次复核]
@@ -60,12 +82,8 @@ flowchart TD
 
 账号名称可重用，连接身份空间、成员随机 ID 和不可变账号归属不可重用。别名冲突拒绝合并，群组不能成为个人，撤权、账号删除重建及轮换仍在执行和发送边界复核。凭据不出现在 `capabilities`、表单回填和兼容公开投影中。
 
-## 可执行约束与验收
+## 架构约束与回归测试
 
-`python scripts/architecture/channel_platforms.py` 已接入架构 CI。检查通用授权、仓储、渠道应用包、消息结构、附件组合、Chain 与启动层中的具体模块导入、协议常量、凭据键、平台枚举分派及 provider 字面量分支；没有写基线模式。允许实现边界是 `app/modules/<provider>/channel.py`、既有模块客户端、模块清单与注册适配器、组合根的装配入口，以及 `database/legacy`/迁移的固定离线算法。允许边界不能成为公共用例或权限逻辑的替身。
+[架构检查](../../scripts/architecture/channel_platforms.py)覆盖公共授权、仓储、渠道应用包、消息结构、附件组合、Chain 与启动层。平台协议代码应位于模块实现、客户端或清单适配器中，组合根负责装配，离线迁移只用固定算法。检查禁止公共层依赖具体平台实现、协议常量或凭据键，并跟踪局部别名、枚举、动态导入和字典查表。动态注册、能力映射和两个动态 provider 的兼容性比较允许保留。检查范围与反例见[架构测试](../../tests/contracts/architecture/test_channel_platform_architecture.py)。
 
-`test_channel_platform_extensions.py` 提供合成渠道，经既有注册表加载，证明规范身份、历史别名、群组拒绝、跨连接、冲突拒绝、规则能力、设置投影与自定义线程均无需修改核心。它还覆盖固定离线升级对照、原模块附件 ABI、Slack 冻结分段和确认后恢复。既有回归继续覆盖账号关联、撤权、跨群组/线程、凭据轮换和同名重建。真实企业微信验收本轮明确跳过。
-
-## 独立平台边界补齐
-
-以[独立平台验收与身份职责](platform-boundaries-completion.md)为本轮补齐设计和调用链；旧 Web 复用测试不再作为扩展完成的证据。
+[独立渠道回归](../../tests/integration/messaging/test_channel_platform_extensions.py)在保留全部内置平台的目录中注册 `platform:boundary-fixture`，使用合成协议与媒体搜索服务，执行真实宿主分派、申请、管理员 HTTP 审批、回执和规则授权。规则仅授予明确的操作范围，执行前由 `resolve_operation` 再次核对。用例覆盖无效签名、伪造连接、群组冒充、跨连接和跨群组、重放、撤权、共享传输类型的歧义，以及固定离线升级、附件兼容与 Slack 分段恢复。
