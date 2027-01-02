@@ -257,6 +257,12 @@
     },
     "target": "asyncio.create_task"
   },
+  "app/api/endpoints/storage.py:asyncio.create_task": {
+    "owners": {
+      "DisconnectAwareFileResponse.__call__": 1
+    },
+    "target": "asyncio.create_task"
+  },
   "app/api/endpoints/subscribe.py:app.runtime.execution.run_in_threadpool": {
     "owners": {
       "seerr_subscribe": 1
