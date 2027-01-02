@@ -709,6 +709,8 @@ def test_config_changed_cleans_disabled_or_removed_mediaserver_cache(monkeypatch
     """
     修改媒体服务器配置禁用或移除 Emby 时，通过 ConfigReloadMixin 立即清理其同步缓存，不等待下一次定时同步。
     """
+    from unittest.mock import Mock
+
     from app.runtime.events import Event
     from app.schemas.event import ConfigChangeEventData
     from app.schemas.types import EventType, SystemConfigKey

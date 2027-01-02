@@ -7509,7 +7509,10 @@
       "execution": "sync_or_async",
       "family": "metadata",
       "input_contract": "MetadataImageRequest",
-      "optional_parameters": [],
+      "optional_parameters": [
+        "artwork_preferences",
+        "preferred_artwork"
+      ],
       "plugin_short_circuit": true,
       "public_to_plugins": true,
       "required_parameters": [
@@ -9232,7 +9235,7 @@
     }
   },
   "run_module": {
-    "call_count": 273,
+    "call_count": 274,
     "dynamic_call_count": 0,
     "dynamic_calls": [],
     "method_count": 229,
@@ -10395,7 +10398,7 @@
         },
         {
           "caller": "app.chain.scraping",
-          "count": 1,
+          "count": 2,
           "mode": "sync"
         }
       ],

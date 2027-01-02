@@ -1795,7 +1795,7 @@ class TheMovieDbModule(MediaAuxiliaryProviderMixin, _ModuleBase):
             media_type in (MediaType.MOVIE, MediaType.TV)
             and isinstance(detail, dict)
             and detail.get("id") == media.tmdb_id
-            and detail.get("media_type") in (media_type, media_type.to_agent())
+            and detail.get("media_type") in (media_type, media_type.to_key())
         )
 
     @staticmethod

@@ -17,7 +17,7 @@
       ]
     },
     "app.factory": {
-      "loaded_app_module_count": 633,
+      "loaded_app_module_count": 635,
       "max_ms": 1263.605,
       "median_ms": 1143.744,
       "min_ms": 1113.309,
@@ -28,7 +28,7 @@
       ]
     },
     "app.main": {
-      "loaded_app_module_count": 635,
+      "loaded_app_module_count": 637,
       "max_ms": 1204.81,
       "median_ms": 1181.071,
       "min_ms": 1179.265,
