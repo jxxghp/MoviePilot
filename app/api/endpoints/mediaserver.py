@@ -1946,6 +1946,30 @@ def latest(
     return sliced
 
 
+# 继续观看栏目仅展示影视内容，过滤所有音乐及音频播放条目。
+_MUSIC_PLAY_ITEM_TYPES = frozenset(
+    {"audio", "musicalbum", "musicartist", "music", "track", "album", "song", "音频"}
+)
+
+
+def _is_music_play_item(item: _SchemaMediaServerPlayItem) -> bool:
+    """
+    判断继续观看返回的条目是否属于音乐或音频内容。
+
+    :param item: 媒体服务器返回的续播条目
+    :return: 属于音乐条目时返回 True
+    """
+    media_type = str(getattr(item, "type", None) or "").strip()
+    item_type = str(getattr(item, "item_type", None) or "").strip().casefold()
+    server_type = str(getattr(item, "server_type", None) or "").strip().casefold()
+    return (
+        media_type == MediaType.MUSIC.value
+        or media_type.casefold() in _MUSIC_PLAY_ITEM_TYPES
+        or item_type in _MUSIC_PLAY_ITEM_TYPES
+        or server_type == "navidrome"
+    )
+
+
 @router.get("/playing", summary="正在播放条目", response_model=List[_SchemaMediaServerPlayItem])
 def playing(
     server: str,
@@ -1954,7 +1978,9 @@ def playing(
     favorite_service: Optional[MediaServerFavoriteService] = Depends(get_optional_mediaserver_favorite_service),
 ) -> Any:
     """
-    获取媒体服务器正在播放条目；已绑定个人账号时严格使用绑定令牌，未绑定时按用户名回退。
+    获取媒体服务器继续观看的影视条目；已绑定个人账号时严格使用绑定令牌，未绑定时按用户名回退。
+
+    音乐及音频播放条目不会出现在继续观看栏目中。
     """
     result_items = _require_mediaserver_result(
         MediaServerChain().playing(
@@ -1964,6 +1990,7 @@ def playing(
             **_browse_user_options(userinfo.username, server),
         )
     )
+    result_items = [item for item in result_items if not _is_music_play_item(item)]
     _stamp_favorite_flags(
         result_items,
         server=server,

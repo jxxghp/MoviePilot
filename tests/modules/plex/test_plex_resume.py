@@ -79,3 +79,42 @@ def test_resume_uses_hub_fields_without_detail_requests(
     assert urlsplit(call.args[0]).path == "/hubs/continueWatching/items"
     assert call.kwargs["params"] == {"contentDirectoryID": "2"}
     assert call.kwargs["headers"]["X-Plex-Container-Size"] == "8"
+
+
+def test_resume_skips_non_video_music_items() -> None:
+    """
+    Plex 继续观看返回音频或专辑条目时应直接跳过，避免伪装为电视剧展示。
+    """
+    session = Mock()
+
+    def respond(url: str, **_kwargs: object) -> SimpleNamespace:
+        path = urlsplit(url).path
+        if path == "/":
+            text = '<MediaContainer machineIdentifier="test-server"/>'
+        elif path == "/hubs/continueWatching/items":
+            text = (
+                '<MediaContainer size="2" totalSize="2">'
+                '<Track key="/library/metadata/2" ratingKey="2" type="track" title="晴天" viewOffset="1000" duration="10000"/>'
+                '<Video key="/library/metadata/1" ratingKey="1" type="movie" title="电影一" year="2026" viewOffset="4000" duration="10000"/>'
+                '</MediaContainer>'
+            )
+        else:
+            raise AssertionError(f"列表展示不应额外请求 {path}")
+        return SimpleNamespace(status_code=200, text=text)
+
+    session.get.side_effect = respond
+    session.get.__name__ = "get"
+    server = PlexServer("http://plex.test:32400", "test-token", session=session)
+    session.get.reset_mock()
+    client = Plex.__new__(Plex)
+    client._plex = server
+    client._host = "http://plex.test:32400/"
+    client._playhost = None
+    client._token = "test-token"
+    client.get_librarys = Mock(return_value=[SimpleNamespace(id="2")])
+
+    result = client.get_resume(8)
+
+    assert result is not None
+    assert [item.id for item in result] == ["/library/metadata/1"]
+    assert result[0].title == "电影一"
