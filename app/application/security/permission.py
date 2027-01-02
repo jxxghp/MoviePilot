@@ -15,7 +15,6 @@ from typing import Any
 
 from app.domain.authorization import (
     CHANNEL_LIBRARY_ROUTES,
-    CHANNEL_OPERATION_GRANTS,
     CHANNEL_PUBLIC_OPERATIONS,
     WEB_LEGACY_OPERATION_IDS,
     authorize_web_operation,
