@@ -1923,6 +1923,9 @@ class Plex:
             if isinstance(item, PlexPartialObject):
                 # SDK 会为缺失属性同步重载详情，继续观看展示不能等待额外的媒体探测。
                 item._autoReload = False
+            # 继续观看仅保留电影与剧集，跳过音乐曲目等非影视条目。
+            if getattr(item, "TYPE", None) not in ("movie", "episode"):
+                continue
             item_type = MediaType.MOVIE.value if item.TYPE == "movie" else MediaType.TV.value
             if item_type == MediaType.MOVIE.value:
                 title = item.title

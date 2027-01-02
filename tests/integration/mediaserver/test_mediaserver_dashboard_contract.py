@@ -649,3 +649,30 @@ def test_emby_bound_user_id_handles_400_me_and_403_users_via_public_list():
     direct_http = Mock()
     assert emby_bound_user_id(direct_http, "http://emby.test/", "bound-token", user_id="saved-uid") == "saved-uid"
     direct_http.get_res.assert_not_called()
+
+
+def test_playing_endpoint_excludes_music_items():
+    """
+    继续观看接口必须统一排除音乐、音频及 Navidrome 播放条目，只保留影视续播记录。
+    """
+    mixed = [
+        MediaServerPlayItem(id="movie-1", item_id="movie-1", title="电影一", type="电影", item_type="Movie"),
+        MediaServerPlayItem(id="song-1", item_id="song-1", title="晴天", type="音乐", item_type="Audio"),
+        MediaServerPlayItem(id="album-1", item_id="album-1", title="叶惠美", item_type="MusicAlbum"),
+        MediaServerPlayItem(id="track-1", item_id="track-1", title="七里香", item_type="song"),
+        MediaServerPlayItem(id="navi-1", item_id="navi-1", title="稻香", server_type="navidrome"),
+        MediaServerPlayItem(id="ep-1", item_id="ep-1", title="剧集一", type="电视剧", item_type="Episode"),
+    ]
+    with patch("app.api.endpoints.mediaserver.MediaServerChain") as chain_cls, patch(
+        "app.api.endpoints.mediaserver.get_user_mediaserver_credential",
+        return_value=None,
+    ):
+        chain_cls.return_value.playing.return_value = mixed
+        result = playing(
+            server="home",
+            count=12,
+            userinfo=SimpleNamespace(sub=1, username="alice"),
+            favorite_service=None,
+        )
+
+    assert [item.item_id for item in result] == ["movie-1", "ep-1"]

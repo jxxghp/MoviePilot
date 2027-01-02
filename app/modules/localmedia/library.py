@@ -88,6 +88,21 @@ _ITEM_TYPE_ALIASES = {
     "album": "musicalbum",
     "track": "audio",
 }
+# 本地媒体库中属于音乐维度的条目类型集合，不参与影视继续观看栏目。
+_MUSIC_ITEM_TYPES = frozenset({"audio", "musicalbum", "musicartist"})
+
+
+def _is_music_item(item: media.MediaServerBrowseItem) -> bool:
+    """
+    判断本地媒体条目是否为音乐专辑或音频曲目。
+
+    :param item: 本地媒体条目
+    :return: 属于音乐条目时返回 True
+    """
+    return (
+        item.media_type == MediaType.MUSIC.value
+        or (item.item_type or "").casefold() in _MUSIC_ITEM_TYPES
+    )
 
 
 def _split_tags(raw: str | None) -> list[str]:
@@ -784,6 +799,8 @@ class _CardPages:
         self._previous: Optional[dict[str, list[str]]] = None
         self._lookup: dict[str, int] = {}
         self._children: dict[str, set[int]] = defaultdict(set)
+        self._music: set[str] = set()
+        self.music_indexed: bool = False
         self._blocks: dict[int, tuple[int, bytes]] = {}
         self._key = files.identity("cards-v2", folder.root_key(), folder.id, folder.merge_group, music_enabled())
 
@@ -807,6 +824,7 @@ class _CardPages:
         return dict(slot=self.slot, fingerprint=self.fingerprint, directories=directories, overview=self.overview,
                     aliases=self.aliases, ambiguous=sorted(self.ambiguous), lookup=self._lookup,
                     children={key: sorted(values) for key, values in self._children.items()},
+                    music=sorted(self._music),
                     blocks=[(number, slot, digest.hex()) for number, (slot, digest) in self._blocks.items()])
 
     @classmethod
@@ -822,6 +840,8 @@ class _CardPages:
             pages.overview = _Overview(overview[0], overview[1], media.MediaServerFilterOptions.model_validate(overview[2]))
         pages._lookup = manifest["lookup"]
         pages._children = {key: set(values) for key, values in manifest["children"].items()}
+        pages._music = set(manifest.get("music") or ())
+        pages.music_indexed = "music" in manifest
         pages._blocks = {number: (slot, bytes.fromhex(digest)) for number, slot, digest in manifest["blocks"]}
         return pages
 
@@ -956,6 +976,8 @@ class _CardPages:
                 self._children[item.parent_id].add(self._lookup[key])
                 if item.series_id:
                     self._children[item.series_id].add(self._lookup[key])
+        self._music = {key for key, item in snapshot.items.items() if _is_music_item(item)}
+        self.music_indexed = True
 
     def _reuse_tables(self, previous: "_CardPages") -> None:
         """
@@ -965,6 +987,8 @@ class _CardPages:
         """
         if self._children == previous._children:
             self._children = previous._children
+        if self._music == previous._music:
+            self._music = previous._music
         if self.aliases == previous.aliases:
             self.aliases = previous.aliases
         if self.overview == previous.overview:
@@ -1059,22 +1083,25 @@ class _CardPages:
 
     def watch_keys(self, history: WatchHistory) -> Iterator[str]:
         """
-        从定位表取候选编号，按完整清单保留唯一匹配的旧编号。调用方已核对分库授权。
+        从定位表取继续观看候选编号，排除音乐条目并保留唯一匹配的旧编号。调用方已核对分库授权。
 
         :param history: 本次筛选专用的成员历史读取器
-        :yields: 无下级的本库条目编号
+        :yields: 无下级的非音乐本库条目编号
         """
         for legacy, current in self.aliases.items():
-            if current in self._lookup and legacy not in self._lookup:
+            if current in self._lookup and current not in self._music and legacy not in self._lookup:
                 history.previous.setdefault(current, []).append(legacy)
-        yield from (key for key in self._lookup if key not in self._children)
+        yield from (key for key in self._lookup if key not in self._children and key not in self._music)
 
     def watch_target(self, key: str) -> str | None:
         """
-        在已授权定位表中查找真实叶子条目，当前编号优先于同名别名。
+        在已授权定位表中查找真实可继续观看的叶子条目，排除音乐条目且当前编号优先于同名别名。
+
+        :param key: 观看记录中的条目标识或旧别名
+        :return: 命中的非音乐叶子条目标识；不匹配或属于音乐条目时返回 None
         """
         target = key if key in self._lookup else self.aliases.get(key)
-        return target if target in self._lookup and target not in self._children else None
+        return target if target in self._lookup and target not in self._children and target not in self._music else None
 
     def _select(self, keys: tuple[str, ...] | None) -> list[int]:
         """
@@ -1801,9 +1828,37 @@ class LocalLibrary:
         except (ValueError, TypeError):
             return None
 
+    def _clear_loaded(self) -> None:
+        """
+        清空本次视图已装载的条目与索引映射，便于切换或回退读取路径。
+        """
+        for mapping in (self.items, self.aliases, self.watched, self.membership, self.history.previous,
+                        self.paths, self.locations, self.updated, self.art, self.backdrop_art, self.thumb_art,
+                        self.poster_folders, self.backdrop_folders, self.thumb_folders, self.sources):
+            mapping.clear()
+
+    def _drop_music_candidates(self, batch_records: dict[str, dict[str, Any]], excluded: set[str]) -> bool:
+        """
+        旧版持久化清单缺少音乐索引时，按批校验候选类型并剔除音乐条目，避免挤占影视续播名额。
+
+        :param batch_records: 当前批次读到的续播记录映射，会原地移除音乐条目
+        :param excluded: 本次查询已确认需跳过的音乐条目标识集合
+        :return: 本批候选分块均成功校验装载时返回 True；遇到快照变更或缺失时返回 False
+        """
+        new_keys = tuple(key for key in batch_records if key not in self.items)
+        if new_keys and not self._hydrate_rows(new_keys, history=False):
+            self._clear_loaded()
+            return False
+        for key in list(batch_records):
+            if (item := self.items.get(key)) is not None and _is_music_item(item):
+                excluded.add(key)
+                batch_records.pop(key, None)
+                self.items.pop(key, None)
+        return True
+
     def _load_resume(self, limit: int) -> None:
         """
-        优先倒序读取独立观看表。旧环境从授权编号读取观看配置。
+        优先倒序读取独立观看表。旧环境从授权编号读取观看配置，并跳过音乐条目。
 
         :param limit: 续播卡片上限
         """
@@ -1816,44 +1871,62 @@ class LocalLibrary:
         if not candidates:
             return
         candidates.sort(key=lambda key: (_number(records[key].get("updated")), key), reverse=True)
-        keys = tuple(candidates[:limit])
-        for folder, snapshot in self._resolve_pages(self._snapshots, keys):
-            for key in keys:
-                if key in snapshot.paths:
-                    self._include(folder, snapshot, key)
+        for offset in range(0, len(candidates), limit):
+            batch = tuple(candidates[offset:offset + limit])
+            for folder, snapshot in self._resolve_pages(self._snapshots, batch):
+                for key in batch:
+                    if key in snapshot.paths:
+                        self._include(folder, snapshot, key)
+            matched = sum(1 for key in candidates[:offset + len(batch)]
+                          if (item := self.items.get(key)) is not None and not _is_music_item(item))
+            if matched >= limit:
+                break
         self._populate(records)
 
     def _load_indexed_resume(self, limit: int, history: WatchHistory) -> bool:
         """
-        只读取成员有断点的条目。被撤权的作品、过期别名和已看作品不占用返回名额。
+        只读取成员有断点的非音乐条目。被撤权的作品、过期别名、已看作品和音乐条目不占用返回名额。
         """
         manifests = [index.pages for _, index in self._snapshots if index.pages]
+        music_known = all(pages.music_indexed for pages in manifests)
         cursor = None
         records: dict[str, dict[str, Any]] = {}
+        excluded: set[str] = set()
         batch_size = max(32, limit * 2)
         while True:
             page = history.recent(cursor, batch_size)
             if page is None:
+                self._clear_loaded()
                 return False
             if not page:
                 break
-            records.update(self._resume_candidates(history, manifests, page))
+            batch_records = self._resume_candidates(history, manifests, page, excluded)
+            if not music_known and batch_records and not self._drop_music_candidates(batch_records, excluded):
+                return False
+            records.update(batch_records)
             cursor = page[-1]
             if len(page) < batch_size or self._resume_threshold(records, limit) > cursor[0]:
                 break
         keys = sorted(records, key=lambda key: (_number(records[key].get("updated")), key), reverse=True)[:limit]
-        if not self._hydrate_rows(tuple(keys), history=False):
+        missing = tuple(key for key in keys if key not in self.items)
+        if missing and not self._hydrate_rows(missing, history=False):
+            self._clear_loaded()
             return False
         self._populate(records)
         return True
 
     @staticmethod
     def _resume_candidates(history: WatchHistory, manifests: list[_CardPages],
-                           page: list[tuple[int, str]]) -> dict[str, dict[str, Any]]:
+                           page: list[tuple[int, str]],
+                           excluded: set[str] | None = None) -> dict[str, dict[str, Any]]:
         """
         定点转换旧编号，再查当前编号及所有已授权旧别名，避免旧断点覆盖当前已看状态。
         """
-        candidates = {target for _, key in page for pages in manifests if (target := pages.watch_target(key))}
+        skipped = excluded or set()
+        candidates = {
+            target for _, key in page for pages in manifests
+            if (target := pages.watch_target(key)) and target not in skipped
+        }
         history.previous = {key: [old for pages in manifests for old in pages.previous(key)] for key in candidates}
         return {key: row for key, row in history.read_many(candidates).items()
                 if _number(row.get("position")) and row.get("played") is not True}
@@ -1871,10 +1944,7 @@ class LocalLibrary:
         """
         按当前登录账号装载完整授权视图，兼容未同步、分级筛选与合并版本的场景。
         """
-        for mapping in (self.items, self.aliases, self.watched, self.membership, self.history.previous,
-                        self.paths, self.locations, self.updated, self.art, self.backdrop_art, self.thumb_art,
-                        self.poster_folders, self.backdrop_folders, self.thumb_folders, self.sources):
-            mapping.clear()
+        self._clear_loaded()
         snapshots = self._resolve_pages(self._snapshots, (item_id,) if item_id else None)
         member, administrator = self._member, self._administrator
         target = next((index.aliases[item_id] for _, index in snapshots
@@ -2289,7 +2359,10 @@ class LocalLibrary:
         """
         rows: list[media.MediaServerBrowseItem]
         if resume:
-            rows = [item for item in self.items.values() if item.resume_position_ms and not item.played]
+            rows = [
+                item for item in self.items.values()
+                if item.resume_position_ms and not item.played and not _is_music_item(item)
+            ]
             rows.sort(key=lambda item: self.watched.get(item.item_id, 0), reverse=True)
         else:
             page = self.browse_items(start_index=offset, limit=limit, sort_order="desc", **query)

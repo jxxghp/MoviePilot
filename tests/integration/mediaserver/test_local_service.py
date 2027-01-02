@@ -1407,6 +1407,110 @@ def test_music_album_and_recording_use_host_tags(standalone: SimpleNamespace, mo
     assert all((state.root / f"song{i}.wav").is_file() for i in (1, 2))
 
 
+def test_music_playback_progress_excluded_from_playing_and_preserves_resume(
+    standalone: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    音乐曲目记录播放进度后仍保留详情续播点，但不得出现在继续观看中或挤占影视名额。
+    """
+    import wave
+
+    from mutagen.id3 import TALB, TIT2, TPE1, TRCK
+    from mutagen.wave import WAVE
+
+    from app.application import localwatch
+    from app.db.adapters.localwatch import TransactionalWatchRepository
+    from app.db.models.user import User
+
+    state = standalone
+    monkeypatch.setattr(settings, "MUSIC_ENABLE", True)
+    with state.sessions.begin() as session:
+        session.add(User(id=7, name="alice"))
+    for number in (1, 2):
+        path = state.root / f"resume-song{number}.wav"
+        with wave.open(str(path), "wb") as audio:
+            audio.setparams((1, 2, 8000, 0, "NONE", ""))
+            audio.writeframes(bytes(16000))
+        tagged = WAVE(path)
+        tagged.add_tags()
+        for frame in (
+            TALB(text="续播专辑"),
+            TIT2(text=f"续播曲目{number}"),
+            TPE1(text="测试艺人"),
+            TRCK(text=str(number)),
+        ):
+            tagged.tags.add(frame)
+        tagged.save()
+    state.chain.sync_local()
+
+    viewer = TokenPayload(sub=7, username="alice")
+    view = state.chain.user_library(viewer, history=False)
+    movie = next(row for row in view.items.values() if row.item_type == "Movie")
+    album = next(row for row in view.items.values() if row.item_type == "MusicAlbum")
+    tracks = sorted(
+        (row for row in view.items.values() if row.item_type == "Audio"),
+        key=lambda row: row.track_number or 0,
+    )
+    assert len(tracks) == 2
+    del view
+
+    repository = TransactionalWatchRepository(state.sessions)
+    monkeypatch.setattr(localwatch, "_repository", repository)
+    repository.write(
+        "alice",
+        {
+            movie.item_id: {"position": 600, "duration": 1000, "updated": 1},
+            tracks[0].item_id: {"position": 500, "duration": 2000, "updated": 10},
+            tracks[1].item_id: {"position": 900, "duration": 2000, "updated": 20},
+        },
+    )
+
+    _restart_library(state, monkeypatch)
+    monkeypatch.setattr(library, "managed_local_scan", lambda: True)
+    original_watch_keys = library._CardPages.watch_keys
+    enumerate_library = Mock(side_effect=AssertionError("新版索引清单下续播不能枚举全库条目"))
+    monkeypatch.setattr(library._CardPages, "watch_keys", enumerate_library)
+
+    # 1. 新版清单 + 独立观看表：更晚播放的音乐不出现在继续观看，且不挤占影视名额
+    with state.chain.member_scope(viewer):
+        playing_rows = state.chain.playing(library.SERVER, count=1)
+        assert [row.item_id for row in playing_rows] == [movie.item_id]
+        # 音乐详情与专辑曲目仍完整保留播放断点，支持专辑内继续播放
+        track_detail = state.chain.item_detail(library.SERVER, tracks[1].item_id)
+        assert track_detail.resume_position_ms == 900
+        album_tracks = state.chain.browse_items(library.SERVER, parent_id=album.item_id, start_index=0, limit=10)
+        resume_by_id = {row.item_id: row.resume_position_ms for row in album_tracks.items}
+        assert resume_by_id[tracks[0].item_id] == 500
+        assert resume_by_id[tracks[1].item_id] == 900
+    enumerate_library.assert_not_called()
+
+    # 2. 模拟升级前遗留的旧版持久化清单（缺少 music 字段）：仍须越过音乐返回更早的影视条目
+    folder_index = library._folder_index(state.chain.user_library(viewer, history=False).folders[0])
+    assert folder_index._pages is not None
+    folder_index._pages._music.clear()
+    folder_index._pages.music_indexed = False
+    with state.chain.member_scope(viewer):
+        legacy_manifest_rows = state.chain.playing(library.SERVER, count=1)
+        assert [row.item_id for row in legacy_manifest_rows] == [movie.item_id]
+
+    # 3. 旧用户配置回退路径（独立观看表不可用时）：同样跳过音乐并返回影视条目
+    monkeypatch.setattr(library._CardPages, "watch_keys", original_watch_keys)
+    monkeypatch.setattr(localwatch, "_repository", None)
+    config = localwatch.get_configured_user_configuration()
+    config.set("alice", "LibraryWatch." + movie.item_id, {"position": 600, "duration": 1000, "updated": 1})
+    config.set("alice", "LibraryWatch." + tracks[0].item_id, {"position": 500, "duration": 2000, "updated": 10})
+    config.set("alice", "LibraryWatch." + tracks[1].item_id, {"position": 900, "duration": 2000, "updated": 20})
+    with state.chain.member_scope(viewer):
+        fallback_rows = state.chain.playing(library.SERVER, count=1)
+        assert [row.item_id for row in fallback_rows] == [movie.item_id]
+
+    # 4. 全量视图路径（包含音乐与影视断点时）：home(resume=True) 仍排除音乐条目
+    full_view = library.LocalLibrary(viewer, history=True)
+    assert any(item.item_type == "Audio" and item.resume_position_ms for item in full_view.items.values())
+    assert [row.item_id for row in full_view.home(5, resume=True)] == [movie.item_id]
+
+
 def test_host_search_and_wallpapers_are_member_only(standalone: SimpleNamespace) -> None:
     """
     未绑定身份或只处于全局任务的插件不能提取本地壁纸，显式成员只得到自己的缩略图入口。
