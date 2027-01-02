@@ -5,7 +5,6 @@
 from typing import List, Optional, cast
 
 from app.application.directory import DirectoryHelper
-from app.application.storage import StorageHelper
 from app.chain.base import ChainBase
 from app.chain.storage import StorageChain
 from app.schemas.dashboard import DownloaderInfo as _SchemaDownloaderInfo
@@ -46,7 +45,7 @@ class DashboardChain(ChainBase):
         :raises ValueError: 严格读取缺少来源或来源未成功报告容量
         """
         directories = DirectoryHelper().get_dirs()
-        references = StorageHelper.get_storage_references()
+        references = StorageChain.get_storage_references()
         storages = {
             references.get(storage, storage)
             for storage in (
