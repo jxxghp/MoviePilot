@@ -958,6 +958,12 @@ class MediaServerPlayItem(BaseModel):
         default=None, ge=0, description="当前用户在该剧集或季内已有且未看的集数；未知时为 None，不表示缺集数"
     )
     image: Optional[str] = Field(default=None, description="图片")
+    backdrop: Optional[str] = Field(
+        default=None, exclude_if=lambda value: value is None, description="横向背景图或剧照地址"
+    )
+    genres: Optional[List[str]] = Field(
+        default=None, exclude_if=lambda value: value is None, description="流派分类标签"
+    )
     link: Optional[str] = Field(default=None, description="链接")
     percent: Optional[float] = Field(default=None, description="播放进度百分比")
     BackdropImageTags: Optional[List[str]] = Field(default_factory=list, description="背景图的服务端图片标签")

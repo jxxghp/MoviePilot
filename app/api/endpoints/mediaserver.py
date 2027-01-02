@@ -2177,6 +2177,8 @@ def _enrich_favorite_play_item(
             played=detail.played,
             unplayed_count=detail.unplayed_count,
             image=detail.poster or detail.thumb or detail.backdrop,
+            backdrop=detail.backdrop or detail.thumb,
+            genres=list(detail.genres) if detail.genres else None,
             link=detail.play_url or record.link,
             percent=detail.played_percentage,
             use_cookies=detail.use_cookies if detail.use_cookies is not None else record.use_cookies,

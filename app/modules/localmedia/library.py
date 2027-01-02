@@ -2342,6 +2342,7 @@ class LocalLibrary:
             type=item.media_type, item_type=item.item_type, year=year, server_type=_TYPE,
             overview=item.overview if latest else None,
             played=item.played, percent=item.played_percentage, image=image,
+            backdrop=item.backdrop or item.thumb,
             unplayed_count=item.unplayed_count,
         )
 

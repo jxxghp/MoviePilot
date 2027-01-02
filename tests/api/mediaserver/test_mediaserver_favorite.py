@@ -153,6 +153,8 @@ def test_mediaserver_favorite_endpoints_enrich_unplayed_and_fallback(
                         title="庆余年",
                         year=2024,
                         poster="/api/v1/system/img/fresh-tv-1",
+                        backdrop="/api/v1/system/img/fresh-tv-1-backdrop",
+                        genres=["古装", "权谋"],
                         played=False,
                         unplayed_count=6,
                     )
@@ -217,8 +219,12 @@ def test_mediaserver_favorite_endpoints_enrich_unplayed_and_fallback(
         assert by_id["tv-1"].unplayed_count == 6
         assert by_id["tv-1"].played is False
         assert by_id["tv-1"].image == "/api/v1/system/img/fresh-tv-1"
+        assert by_id["tv-1"].backdrop == "/api/v1/system/img/fresh-tv-1-backdrop"
+        assert by_id["tv-1"].genres == ["古装", "权谋"]
         assert by_id["movie-off"].title == "离线电影"
         assert by_id["movie-off"].year == "2020"
+        assert by_id["movie-off"].backdrop is None
+        assert "backdrop" not in by_id["movie-off"].model_dump()
 
         detail_res = mediaserver_endpoint.item_detail(
             itemid="tv-1",
