@@ -4,6 +4,7 @@
 会话及事务由调用方管理，本模块不负责提交或回滚。
 """
 
+from collections.abc import Collection
 from datetime import datetime
 from typing import Any, List, Optional, Self
 
@@ -170,9 +171,26 @@ class MediaServerItem(Base):
         return item
 
     @classmethod
+    def _apply_server_scope(
+            cls,
+            statement: Select[tuple["MediaServerItem"]],
+            server: Optional[str] = None,
+            servers: Optional[Collection[str]] = None,
+    ) -> Select[tuple["MediaServerItem"]]:
+        """
+        为查询语句附加媒体服务器范围约束。
+        """
+        if server:
+            return statement.where(cls.server == server)
+        if servers is not None:
+            return statement.where(cls.server.in_(tuple(servers)))
+        return statement
+
+    @classmethod
     def _cross_source_title_statement(
             cls, title: str, mtype: Optional[str], year: str | int,
             media_source: MediaSource | str, server: Optional[str] = None,
+            servers: Optional[Collection[str]] = None,
     ) -> Select[tuple["MediaServerItem"]]:
         """
         构造跨来源标题回退查询；同来源条目在精确身份未命中时必然是另一部作品。
@@ -184,8 +202,7 @@ class MediaServerItem(Base):
         )
         if mtype:
             statement = statement.where(cls.item_type == mtype)
-        if server:
-            statement = statement.where(cls.server == server)
+        statement = cls._apply_server_scope(statement, server=server, servers=servers)
         return statement.order_by(cls.id)
 
     @classmethod
@@ -215,17 +232,22 @@ class MediaServerItem(Base):
             cls, db: AsyncSession, media_source: MediaSource | str, media_id: str,
             mtype: Optional[str],
             server: Optional[str] = None,
+            servers: Optional[Collection[str]] = None,
     ) -> Optional[Self]:
         """
         异步按规范媒体身份和类型查询媒体服务器条目。
         """
-        statement = select(cls).filter(
-            cls.media_source == str(media_source),
-            cls.media_id == str(media_id),
-            cls.item_type == mtype,
+        if not server and servers is not None and not servers:
+            return None
+        statement = cls._apply_server_scope(
+            select(cls).filter(
+                cls.media_source == str(media_source),
+                cls.media_id == str(media_id),
+                cls.item_type == mtype,
+            ),
+            server=server,
+            servers=servers,
         )
-        if server:
-            statement = statement.filter(cls.server == server)
         result = await db.execute(statement)
         item: Optional[Self] = result.scalars().first()
         return item
@@ -234,12 +256,15 @@ class MediaServerItem(Base):
     async def async_list_cross_source_by_title(
             cls, db: AsyncSession, title: str, mtype: Optional[str], year: str | int,
             media_source: MediaSource | str, server: Optional[str] = None,
+            servers: Optional[Collection[str]] = None,
     ) -> List["MediaServerItem"]:
         """
         异步返回可作为跨来源候选的同标题同年份条目。
         """
+        if not server and servers is not None and not servers:
+            return []
         statement = cls._cross_source_title_statement(
-            title, mtype, year, media_source, server
+            title, mtype, year, media_source, server, servers=servers
         )
         result = await db.execute(statement)
         return list(result.scalars().all())
@@ -248,10 +273,13 @@ class MediaServerItem(Base):
     async def async_exists_by_title(
             cls, db: AsyncSession, title: str, mtype: Optional[str], year: Optional[str | int],
             server: Optional[str] = None,
+            servers: Optional[Collection[str]] = None,
     ) -> Optional[Self]:
         """
         异步按标题及可选类型、年份和服务器查询首条记录。
         """
+        if not server and servers is not None and not servers:
+            return None
         if not mtype and not year:
             statement = select(cls).filter(cls.title == title)
         elif not year:
@@ -264,8 +292,7 @@ class MediaServerItem(Base):
                 cls.item_type == mtype,
                 cls.year == str(year),
             )
-        if server:
-            statement = statement.filter(cls.server == server)
+        statement = cls._apply_server_scope(statement, server=server, servers=servers)
         result = await db.execute(statement)
         item: Optional[Self] = result.scalars().first()
         return item

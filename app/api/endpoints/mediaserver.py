@@ -54,6 +54,7 @@ from app.application.mediaserver import (
     MEDIA_SERVER_EXISTENCE_QUERY,
     MediaServerBrowseIndexUnavailable,
     MediaServerQueryService,
+    get_enabled_external_mediaservers,
     get_mediaserver_configs,
 )
 from app.application.mediaserverfavorite import (
@@ -1491,15 +1492,22 @@ async def exists_local(
         season = meta.begin_season if meta else None
     # 返回对象
     ret_info = {}
-    # 本地数据库是否存在
-    found = await service.find_item(
-        title=meta.name if meta else None,
-        year=year,
-        mtype=mtype,
-        media_source=media_source,
-        media_id=media_id,
-        season=season,
-    )
+    # 本地数据库是否存在（已禁用或已移除的外部媒体服务器缓存不参与命中）
+    enabled_servers = get_enabled_external_mediaservers()
+    if enabled_servers is not None and not enabled_servers:
+        found = None
+    else:
+        find_kwargs: dict[str, Any] = {
+            "title": meta.name if meta else None,
+            "year": year,
+            "mtype": mtype,
+            "media_source": media_source,
+            "media_id": media_id,
+            "season": season,
+        }
+        if enabled_servers is not None:
+            find_kwargs["servers"] = enabled_servers
+        found = await service.find_item(**find_kwargs)
     if found and found.item_id:
         ret_info = {"id": found.item_id}
         # 条目标识只在所属服务器内唯一；旧缓存缺少服务器名称时省略该键，不输出空值

@@ -14,12 +14,14 @@ from app.application.mediaserver import (
     MediaServerSyncItem,
     build_media_server_browse_index,
     cached_media_server_browse_index,
+    get_enabled_external_mediaservers,
     get_mediaserver_configs,
 )
 from app.application.security.url import SecurityUtils
 from app.chain.base import ChainBase
 from app.runtime.features import media_enabled, music_enabled
 from app.runtime.log import logger
+from app.runtime.reload import ConfigReloadMixin
 from app.runtime.stop import runtime_stop_state
 from app.schemas.event import AuthCredentials
 from app.schemas.mediaserver import (
@@ -36,7 +38,7 @@ from app.schemas.mediaserver import (
     MediaServerQueryOptions,
     MediaServerSeasonInfo,
 )
-from app.schemas.types import MediaType
+from app.schemas.types import MediaType, SystemConfigKey
 
 lock = threading.Lock()
 
@@ -49,10 +51,42 @@ _LIBRARY_SYNC_QUERY = MediaServerQueryOptions(fields=frozenset({MediaServerField
 _EPISODE_SYNC_QUERY = MediaServerQueryOptions(fields=frozenset())
 
 
-class MediaServerChain(ChainBase):
+class MediaServerChain(ChainBase, ConfigReloadMixin):
     """
     媒体服务器处理链
     """
+
+    CONFIG_WATCH = {SystemConfigKey.MediaServers.value}
+
+    def on_config_changed(self) -> None:
+        """
+        媒体服务器配置变更后立即清理已禁用或已移除外部服务器的同步缓存。
+        """
+        self.cleanup_disabled_servers()
+
+    def cleanup_disabled_servers(self) -> int:
+        """
+        媒体服务器配置保存后立即清理已禁用或已移除外部服务器的同步缓存，
+        避免停用 Emby 等外部服务后详情与入库状态仍命中旧缓存。
+        """
+        enabled_servers = [
+            item.name
+            for item in get_mediaserver_configs()
+            if item and item.enabled and isinstance(item.name, str) and item.name
+        ]
+        with lock:
+            deleted = self.media_server_repository.delete_excluded_servers(enabled_servers)
+        if deleted:
+            logger.info(f"媒体服务器配置变更，已清理 {deleted} 条已停用或已移除服务器的缓存条目")
+        return deleted
+
+    def _cleanup_empty_external_servers(self) -> None:
+        """
+        外部媒体服务器配置已显式清空时，清除遗留的外部服务器同步缓存。
+        """
+        if get_enabled_external_mediaservers() is not None:
+            with lock:
+                self.media_server_repository.delete_excluded_servers([])
 
     @staticmethod
     def _sign_image_url(url: Optional[str]) -> Optional[str]:
@@ -1320,6 +1354,7 @@ class MediaServerChain(ChainBase):
         """
         mediaservers = get_mediaserver_configs(include_disabled=True)
         if not mediaservers:
+            self._cleanup_empty_external_servers()
             if progress_callback:
                 progress_callback(value=100, text="未配置媒体服务器，跳过同步")
             return

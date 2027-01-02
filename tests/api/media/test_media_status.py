@@ -465,3 +465,105 @@ async def test_cold_status_never_converts_and_warm_status_respects_groups_and_se
     assert warm[1].seasons == {2: "normal"}
     convert.assert_not_awaited()
     mapping_port.async_query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_disabled_external_server_is_skipped_in_status_and_exists(db, monkeypatch):
+    """
+    禁用或清空外部媒体服务器后，即使数据库仍残留旧同步记录，状态与存在查询也必须跳过已禁用服务器。
+    """
+    from app.api.endpoints import mediaserver as mediaserver_endpoint
+    from app.application.mediaserver import MediaServerQueryService
+    from app.schemas.system import MediaServerConf
+    from app.schemas.token import TokenPayload
+
+    db.add(
+        MediaServerItem(
+            server="Emby", item_id="emby-999", media_source="themoviedb", media_id="999",
+            title="饥饿游戏：收获日出", year="2026", item_type="电影",
+        ),
+        MediaServerItem(
+            server="Plex", item_id="plex-888", media_source="themoviedb", media_id="888",
+            title="另一部电影", year="2026", item_type="电影",
+        ),
+    )
+
+    monkeypatch.setattr(
+        "app.application.mediaserver.get_mediaserver_configs",
+        lambda include_disabled=False: [
+            MediaServerConf(name="Emby", type="emby", enabled=False),
+        ] if include_disabled else [],
+    )
+
+    actor = SimpleNamespace(id=7, name="alice", is_superuser=False, permissions={"library": True})
+    query_items = [
+        MediaStatusQuery(media_source="themoviedb", media_id="999", title="饥饿游戏：收获日出", year="2026", mtype="电影"),
+        MediaStatusQuery(media_source="themoviedb", media_id="888", title="另一部电影", year="2026", mtype="电影"),
+    ]
+    rows = await _read(query_items, actor)
+    assert (rows[0].server, rows[0].item_id) == (None, None)
+    assert (rows[1].server, rows[1].item_id) == (None, None)
+
+    async with async_session_scope() as session:
+        query_service = MediaServerQueryService(MediaServerOper(session))
+        resp = await mediaserver_endpoint.exists_local(
+            title="饥饿游戏：收获日出",
+            year="2026",
+            mtype="电影",
+            media_source=MediaSource.TMDB,
+            media_id="999",
+            season=None,
+            service=query_service,
+            _=TokenPayload(sub=7, username="alice"),
+        )
+    assert resp.success is True
+    assert resp.data == {"item": {}}
+
+    monkeypatch.setattr(
+        "app.application.mediaserver.get_mediaserver_configs",
+        lambda include_disabled=False: [
+            MediaServerConf(name="Emby", type="emby", enabled=False),
+            MediaServerConf(name="Plex", type="plex", enabled=True),
+        ] if include_disabled else [MediaServerConf(name="Plex", type="plex", enabled=True)],
+    )
+    rows_with_plex = await _read(query_items, actor)
+    assert (rows_with_plex[0].server, rows_with_plex[0].item_id) == (None, None)
+    assert (rows_with_plex[1].server, rows_with_plex[1].item_id) == ("Plex", "plex-888")
+
+    async with async_session_scope() as session:
+        query_service = MediaServerQueryService(MediaServerOper(session))
+        resp_plex = await mediaserver_endpoint.exists_local(
+            title="另一部电影",
+            year="2026",
+            mtype="电影",
+            media_source=MediaSource.TMDB,
+            media_id="888",
+            season=None,
+            service=query_service,
+            _=TokenPayload(sub=7, username="alice"),
+        )
+    assert resp_plex.success is True
+    assert resp_plex.data == {"item": {"id": "plex-888", "server": "Plex"}}
+
+    class _ClearedConfig:
+        """
+        模拟历史版本将清空后的 MediaServers 落盘为 None 的配置读取桩。
+        """
+
+        def get(self, _key):
+            """
+            返回已清空的 MediaServers 配置值。
+            """
+            return None
+
+        def all(self):
+            """
+            返回包含 MediaServers 键的完整配置字典。
+            """
+            return {"MediaServers": None}
+
+    monkeypatch.setattr("app.application.mediaserver.get_mediaserver_configs", lambda include_disabled=False: [])
+    monkeypatch.setattr("app.application.mediaserver.get_configured_system_config", lambda: _ClearedConfig())
+    rows_cleared = await _read(query_items, actor)
+    assert (rows_cleared[0].server, rows_cleared[0].item_id) == (None, None)
+    assert (rows_cleared[1].server, rows_cleared[1].item_id) == (None, None)

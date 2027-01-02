@@ -703,3 +703,65 @@ def test_disabled_music_sync_skips_music_servers_and_libraries(monkeypatch):
     assert [library.id for library in contexts["video"][0]] == ["video"]
     chain.librarys.assert_called_once()
     repository.delete_excluded_servers.assert_called_once_with(["video", "music"])
+
+
+def test_config_changed_cleans_disabled_or_removed_mediaserver_cache(monkeypatch):
+    """
+    修改媒体服务器配置禁用或移除 Emby 时，通过 ConfigReloadMixin 立即清理其同步缓存，不等待下一次定时同步。
+    """
+    from app.runtime.events import Event
+    from app.schemas.event import ConfigChangeEventData
+    from app.schemas.types import EventType, SystemConfigKey
+
+    chain = object.__new__(MediaServerChain)
+    repository = Mock()
+    repository.delete_excluded_servers.return_value = 3
+    chain.media_server_repository = repository
+
+    monkeypatch.setattr(
+        MEDIA_SERVER_CHAIN_MODULE,
+        "get_mediaserver_configs",
+        lambda: [
+            SimpleNamespace(name="Emby", type="emby", enabled=False),
+            SimpleNamespace(name="Plex", type="plex", enabled=True),
+        ],
+    )
+    chain.handle_config_changed(
+        Event(
+            EventType.ConfigChanged,
+            ConfigChangeEventData(
+                key={SystemConfigKey.MediaServers.value},
+                change_type="update",
+            ),
+        )
+    )
+    repository.delete_excluded_servers.assert_called_once_with(["Plex"])
+
+    repository.reset_mock()
+    monkeypatch.setattr(
+        MEDIA_SERVER_CHAIN_MODULE,
+        "get_mediaserver_configs",
+        lambda: [],
+    )
+    chain.handle_config_changed(
+        Event(
+            EventType.ConfigChanged,
+            ConfigChangeEventData(
+                key={SystemConfigKey.MediaServers.value},
+                change_type="update",
+            ),
+        )
+    )
+    repository.delete_excluded_servers.assert_called_once_with([])
+
+    repository.reset_mock()
+    chain.handle_config_changed(
+        Event(
+            EventType.ConfigChanged,
+            ConfigChangeEventData(
+                key={SystemConfigKey.Downloaders.value},
+                change_type="update",
+            ),
+        )
+    )
+    repository.delete_excluded_servers.assert_not_called()
