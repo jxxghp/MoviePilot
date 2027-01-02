@@ -120,7 +120,7 @@ def system_info(_: Any = Depends(get_current_active_superuser)) -> Any:
 def downloader(
     name: Optional[str] = None,
     runtime_config: ApiRuntimeConfig = Depends(get_api_runtime_config),
-    _: Any = Depends(get_current_active_superuser),
+    _: Any = Depends(require_web_operation("download.manage")),
 ) -> Any:
     """
     查询下载器信息
@@ -212,7 +212,7 @@ async def schedule_progress2(
 async def transfer(
     days: Optional[int] = 7,
     service: DashboardQueryService = Depends(get_dashboard_query_service),
-    _: Any = Depends(get_current_active_superuser),
+    _: Any = Depends(require_web_operation("transfer.history")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
