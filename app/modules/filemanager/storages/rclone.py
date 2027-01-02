@@ -636,6 +636,8 @@ class Rclone(StorageBase):
                 stderr=subprocess.STDOUT,
                 startupinfo=self.__get_hidden_shell(),
                 universal_newlines=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1
             )
 
@@ -696,6 +698,8 @@ class Rclone(StorageBase):
                 stderr=subprocess.STDOUT,
                 startupinfo=self.__get_hidden_shell(),
                 universal_newlines=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1
             )
 
@@ -778,6 +782,8 @@ class Rclone(StorageBase):
                 stderr=subprocess.STDOUT,
                 startupinfo=self.__get_hidden_shell(),
                 universal_newlines=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1
             )
 
@@ -833,6 +839,8 @@ class Rclone(StorageBase):
                 stderr=subprocess.STDOUT,
                 startupinfo=self.__get_hidden_shell(),
                 universal_newlines=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1
             )
 

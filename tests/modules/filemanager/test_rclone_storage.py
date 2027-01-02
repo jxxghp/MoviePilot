@@ -2,10 +2,12 @@
 验证 Rclone 目录创建的并发串行化及延迟可见回退。
 """
 
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Union
+from typing import Any, Union
 from unittest.mock import patch
 
 import pytest
@@ -355,3 +357,48 @@ def test_rclone_open_file_stream_reads_ranges_without_temp_download(monkeypatch:
     monkeypatch.setattr(file_module, "_support_storages", {"rclone"})
     monkeypatch.setattr(file_module, "_FileManagerModule__get_storage_oper", lambda _s: storage)
     assert file_module.supports_file_stream("rclone") is True
+
+
+_RCLONE_OUTPUT = (
+    "Transferred:   1 B / 2 B, 50%, 1 B/s, ETA 1s\n"
+    " * 电影/流浪地球2（2023）.mkv: 50% /2 B, 1 B/s, 1s\n"
+    "Transferred:   2 B / 2 B, 100%, 1 B/s, ETA 0s\n"
+)
+
+
+@pytest.mark.parametrize("operation", ["download", "upload", "move", "copy"])
+def test_transfer_reads_rclone_output_as_utf8(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    operation: str,
+) -> None:
+    """
+    系统默认编码不是 UTF-8 时，rclone 输出中的文件名不会使传输被判为失败。
+    """
+    real_popen = subprocess.Popen
+
+    def _popen_with_ascii_default(_cmd: list[str], **kwargs: Any) -> subprocess.Popen:
+        """
+        启动输出 UTF-8 文件名的真实子进程；未指定编码时按 ASCII 严格解码。
+        """
+        kwargs.setdefault("encoding", "ascii")
+        script = f"import sys; sys.stdout.buffer.write({_RCLONE_OUTPUT.encode('utf-8')!r})"
+        return real_popen([sys.executable, "-c", script], **kwargs)
+
+    monkeypatch.setattr(rclone_module.subprocess, "Popen", _popen_with_ascii_default)
+    progress: list[float] = []
+    monkeypatch.setattr(rclone_module, "transfer_process", lambda _path: progress.append)
+    storage = Rclone()
+    monkeypatch.setattr(storage, "_command_prefix", lambda: ["rclone"])
+    monkeypatch.setattr(storage, "get_item", lambda path: _make_dir_item(path))
+    source = schemas.FileItem(storage="rclone", type="file", path="/电影/流浪地球2.mkv", name="流浪地球2.mkv")
+
+    if operation == "download":
+        result = storage.download(source, tmp_path)
+    elif operation == "upload":
+        result = storage.upload(_make_dir_item("/电影"), tmp_path / "流浪地球2.mkv")
+    else:
+        result = getattr(storage, operation)(source, Path("/归档"), "流浪地球2.mkv")
+
+    assert result
+    assert progress[-1] == 100
