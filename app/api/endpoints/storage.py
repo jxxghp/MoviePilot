@@ -2,6 +2,7 @@
 提供存储配置及文件系统浏览、查询和操作接口。
 """
 
+import asyncio
 import fnmatch
 import math
 import posixpath
@@ -11,7 +12,9 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, HTTPException
 from starlette.background import BackgroundTask
+from starlette.requests import ClientDisconnect
 from starlette.responses import FileResponse, Response
+from starlette.types import Message, Receive, Scope, Send
 
 from app.api.dependencies.auth import (
     get_current_active_superuser,
@@ -559,6 +562,59 @@ def _cleanup_remote_temp_file(fileitem: _SchemaFileItem, tmp_file: Path) -> None
         pass
 
 
+class DisconnectAwareFileResponse(FileResponse):
+    """
+    客户端断开后停止继续读取文件，并保留响应后台清理任务的执行机会。
+    """
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """
+        监听 ASGI 断连消息，在每个响应分块发送前检查，避免大文件 Range 请求持续读完。
+
+        :param scope: ASGI 请求作用域
+        :param receive: ASGI 接收可调用对象
+        :param send: ASGI 发送可调用对象
+        """
+        disconnect_event = asyncio.Event()
+
+        async def watch_disconnect() -> None:
+            """
+            等待客户端断连消息并通知响应循环。
+            """
+            while True:
+                message = await receive()
+                if message.get("type") == "http.disconnect":
+                    disconnect_event.set()
+                    return
+
+        watcher = asyncio.create_task(watch_disconnect())
+        background_task = self.background
+        self.background = None
+
+        async def send_with_disconnect_check(message: Message) -> None:
+            """
+            断连后拒绝继续发送响应体。
+
+            :param message: 本次待发送的 ASGI 响应消息
+            :raises ClientDisconnect: 客户端已断开时终止文件响应
+            """
+            if disconnect_event.is_set():
+                raise ClientDisconnect()
+            await send(message)
+
+        try:
+            await super().__call__(scope, receive, send_with_disconnect_check)
+        except BaseException:
+            if background_task is not None:
+                await background_task()
+            raise
+        else:
+            if background_task is not None:
+                await background_task()
+        finally:
+            watcher.cancel()
+
+
 @router.post(
     "/download",
     summary="下载文件",
@@ -591,7 +647,7 @@ def download(
             if (fileitem.storage or "local") != "local"
             else None
         )
-        return FileResponse(path=tmp_file, background=cleanup)
+        return DisconnectAwareFileResponse(path=tmp_file, background=cleanup)
     return _SchemaResponse(success=False)
 
 

@@ -11,8 +11,9 @@ from typing import Any, Literal
 
 type AuthorizationScope = Literal["search", "subscribe", "download", "library"]
 
-# 新成员默认拥有的业务能力；媒体库查询和管理员能力必须单独授予。
-DEFAULT_MEMBER_SCOPES: tuple[AuthorizationScope, ...] = ("search", "subscribe", "download")
+# 开放准入只授予三项传统媒体能力，避免默认权限扩展时连带扩大开放准入。
+OPEN_MEDIA_SCOPES: tuple[AuthorizationScope, ...] = ("search", "subscribe", "download")
+DEFAULT_MEMBER_SCOPES = OPEN_MEDIA_SCOPES
 # 授权系统接受的完整能力集合，管理员拥有全部能力。
 AUTHORIZATION_SCOPES: tuple[AuthorizationScope, ...] = (*DEFAULT_MEMBER_SCOPES, "library")
 
@@ -430,6 +431,7 @@ def authorize_web_operation(
     operation_id: str,
     *,
     media_type: str | None = None,
+    final_media_type: bool = False,
 ) -> tuple[bool, str]:
     """
     校验网页登录用户是否允许执行指定的白名单业务 API 操作。
@@ -438,6 +440,7 @@ def authorize_web_operation(
     :param permissions: 网页用户权限字典
     :param operation_id: 白名单业务 API 操作 ID
     :param media_type: 可选媒体类型，用于细分订阅功能权限
+    :param final_media_type: 到达写入边界仍无法识别类型时，必须具备全部媒体类型权限
     :return: ``(是否允许, 拒绝原因)`` 二元组
     """
     if is_superuser:
@@ -457,6 +460,11 @@ def authorize_web_operation(
                 return True, ""
             label = WEB_PERMISSION_FEATURE_LABELS.get(media_feature, media_feature)
             return False, f"权限不足：当前账号未开通「{label}」权限，无法执行操作 {operation_id}"
+        if (final_media_type or media_type is not None) and not all(
+            has_web_permission(False, permissions, "subscribe", feature)
+            for feature in set(_SUBSCRIBE_MEDIA_TYPE_FEATURES.values())
+        ):
+            return False, "订阅媒体类型未确定，无法核实当前账号的订阅权限"
 
     for category, feature in requirements:
         if has_web_permission(False, permissions, category, feature):

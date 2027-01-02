@@ -186,7 +186,9 @@ async def test_global_read_only_switch_blocks_private_reads(monkeypatch: pytest.
 
 @pytest.mark.asyncio
 async def test_scoped_admin_key_filters_discovery_and_redacts_sites(monkeypatch: pytest.MonkeyPatch) -> None:
-    """降权的个人密钥只发现获准操作，调度使用实时账号身份并剔除站点凭据。"""
+    """
+    降权的个人密钥只发现获准操作，调度签发降权令牌并剔除站点凭据。
+    """
     token_factory = Mock(return_value="internal-jwt")
     monkeypatch.setattr("app.application.mcp.create_access_token", token_factory)
     executor = AsyncMock()
@@ -218,7 +220,8 @@ async def test_scoped_admin_key_filters_discovery_and_redacts_sites(monkeypatch:
     )
     assert json.loads(called.payload["result"]["content"][0]["text"])["data"] == [{"name": "site"}]
     assert executor.execute.await_args.kwargs["bearer_token"] == "internal-jwt"
-    assert token_factory.call_args.kwargs["super_user"] is True
+    assert token_factory.call_args.kwargs["super_user"] is False
+    assert token_factory.call_args.kwargs["mcp_key_scoped"] is True
 
 
 def test_personal_key_is_one_time_and_realtime() -> None:

@@ -42,3 +42,7 @@ class TokenPayload(BaseModel):
     super_user: Optional[bool] = Field(default=None, description="超级用户")
     level: Optional[int] = Field(default=None, description="权限级别")
     purpose: Optional[str] = Field(default=None, description="令牌用途 authentication\\resource")
+    mcp_key_scoped: Optional[bool] = Field(
+        default=None,
+        description="个人 MCP 密钥受限会话签发的内部令牌，超级管理员身份可能按密钥权限降权",
+    )

@@ -85,6 +85,7 @@ def create_access_token(
     expires_delta: Optional[timedelta] = None,
     level: Optional[int] = 1,
     purpose: Optional[str] = "authentication",
+    mcp_key_scoped: bool = False,
 ) -> str:
     """
     创建带身份、权限等级和用途声明的 JWT 访问令牌。
@@ -95,6 +96,7 @@ def create_access_token(
     :param expires_delta: 自定义有效期；None 时按用途使用默认有效期
     :param level: 权限级别
     :param purpose: 令牌用途，authentication 或 resource
+    :param mcp_key_scoped: 是否为个人 MCP 密钥受限会话签发的降权内部令牌
     :return: 已签名的 JWT 字符串
     :raises ValueError: 自定义有效期不是正数
     """
@@ -125,6 +127,8 @@ def create_access_token(
         "level": level,
         "purpose": purpose,
     }
+    if mcp_key_scoped:
+        payload["mcp_key_scoped"] = True
     encoded: str = jwt.encode(payload, secret_key, algorithm=ALGORITHM)
     return encoded
 

@@ -211,6 +211,7 @@ class McpService:
         校验并执行 ``moviepilot_api`` 工具调用。
 
         :param params: MCP tools/call 参数
+        :param principal: 已认证的 MCP 主体及个人密钥权限交集
         :return: MCP 工具结果内容
         :raises McpProtocolError: 工具名或参数合同无效
         """
@@ -230,12 +231,13 @@ class McpService:
         bearer_token = None
         user = getattr(principal, "user", None)
         if user is not None:
-            # REST 鉴权会比对数据库中的角色。密钥的权限交集在调度前执行。
+            # 标记个人密钥的显式降权，让 REST 身份复核接受收窄后的管理员位。
             bearer_token = create_access_token(
                 userid=user.id,
                 username=user.name,
-                super_user=user.is_superuser,
+                super_user=principal.is_admin,
                 expires_delta=timedelta(minutes=1),
+                mcp_key_scoped=True,
             )
         try:
             result_text = await self._executor.execute(
@@ -301,7 +303,14 @@ def _authorize_operation(
     operation_id: str,
     arguments: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str]:
-    """发现和执行复用同一权限判定，执行时同时检查订阅媒体类型。"""
+    """
+    发现和执行复用同一权限判定，执行时同时检查订阅媒体类型。
+
+    :param principal: 已认证的 MCP 主体及密钥有效权限
+    :param operation_id: 固定业务操作标识
+    :param arguments: 执行阶段的规范参数，发现阶段为空
+    :return: 是否允许执行及拒绝原因
+    """
     spec = resolve_api_operation(operation_id)
     if spec is None:
         return False, "Unknown API operation"

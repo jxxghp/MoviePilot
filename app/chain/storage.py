@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, cast
 
 from app.application.directory import DirectoryHelper
-from app.application.storage import storage_module_invocation
+from app.application.storage import StorageHelper, storage_module_invocation
 from app.chain.base import ChainBase
 from app.runtime.log import logger
 from app.schemas.exception import StorageQueryError
@@ -18,6 +18,15 @@ class StorageChain(ChainBase):
     """
     存储处理链
     """
+
+    @staticmethod
+    def get_storage_references() -> Dict[str, str]:
+        """
+        获取旧提供方别名到稳定存储实例 ID 的映射。
+
+        :return: 兼容别名与稳定实例 ID 的对应关系
+        """
+        return StorageHelper.get_storage_references()
 
     @storage_module_invocation('storage_manage')
     def manage_storage(self, storage: str, action: str, **params: Any) -> Dict[str, Any]:

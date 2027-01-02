@@ -2,11 +2,13 @@
 渠道授权管理 API 的输入和输出合同。
 """
 
-from typing import Literal, cast
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-type ChannelScope = Literal["search", "subscribe", "download", "library"]
+from app.domain.authorization import AUTHORIZATION_SCOPES, DEFAULT_MEMBER_SCOPES, AuthorizationScope
+
+type ChannelScope = AuthorizationScope
 
 
 class ChannelMember(BaseModel):
@@ -38,9 +40,7 @@ class ChannelMemberUpdate(BaseModel):
     status: Literal["approved", "rejected", "disabled"] = Field(description="批准、拒绝或停用")
     role: Literal["member", "admin"] = Field(default="member", description="角色；管理员必须由界面单独确认")
     scopes: list[ChannelScope] = Field(
-        default_factory=lambda: cast(
-            list[ChannelScope], ["search", "subscribe", "download"]
-        ),
+        default_factory=lambda: list(DEFAULT_MEMBER_SCOPES),
         description="普通成员可用能力；媒体库只读查询需单独勾选",
     )
 
@@ -74,10 +74,7 @@ class ChannelAuthorizationData(BaseModel):
     members: list[ChannelMember] = Field(description="成员与待审批记录")
     channels: list[AuthorizationChannel] = Field(description="可管理的通知实例")
     scopes: list[ChannelScope] = Field(
-        default_factory=lambda: cast(
-            list[ChannelScope],
-            ["search", "subscribe", "download", "library"],
-        ),
+        default_factory=lambda: list(AUTHORIZATION_SCOPES),
         description="当前后端支持的渠道能力目录，供新旧前端协商兼容",
     )
 
@@ -123,9 +120,8 @@ class ChannelMemberBatch(BaseModel):
     action: Literal["approve", "reject", "disable", "delete"] = Field(description="批量通过、拒绝、停用或删除")
     members: list[ChannelMemberBatchTarget] = Field(min_length=1, max_length=100, description="最多一百个不重复成员")
     scopes: list[ChannelScope] = Field(
-        default_factory=lambda: cast(
-            list[ChannelScope], ["search", "subscribe", "download"]
-        ), min_length=1, description="批量审批明确授予的普通成员权限",
+        default_factory=lambda: list(DEFAULT_MEMBER_SCOPES), min_length=1,
+        description="批量审批明确授予的普通成员权限",
     )
     confirm_approved: bool = Field(default=False, description="是否再次确认删除所选已授权成员")
 

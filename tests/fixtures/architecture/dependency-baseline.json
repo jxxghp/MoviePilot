@@ -807,8 +807,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10258,
-  "edge_sha256": "0959ec273483716824deb600d2acbf4e820519c2cc80ca8d7cdda7f246203a60",
+  "edge_count": 10262,
+  "edge_sha256": "614599fda9c72708e730447e70006f659fa363fb19cd78aec05cfc6c9b95e214",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -9688,12 +9688,16 @@
     "app.scheduler.services -> app.schemas",
     "app.scheduler.services -> app.schemas.message",
     "app.schemas -> app.schemas.exports",
+    "app.schemas.authorization -> app.domain",
+    "app.schemas.authorization -> app.domain.authorization",
     "app.schemas.cache -> app.schemas",
     "app.schemas.cache -> app.schemas.types",
     "app.schemas.calendar -> app.schemas",
     "app.schemas.calendar -> app.schemas.types",
     "app.schemas.category -> app.schemas",
     "app.schemas.category -> app.schemas.common",
+    "app.schemas.channel -> app.domain",
+    "app.schemas.channel -> app.domain.authorization",
     "app.schemas.channel -> app.schemas",
     "app.schemas.channel -> app.schemas.common",
     "app.schemas.context -> app.schemas",

@@ -599,6 +599,67 @@ def test_auth_service_reads_user_by_id_and_accepts_current_token_identity():
     assert users.get_by_id.call_count == 2
 
 
+def test_mcp_scoped_token_allows_intentional_superuser_downgrade():
+    """
+    个人 MCP 密钥将超管收敛为普通权限视图时，内部令牌的降权声明应通过身份校验。
+    """
+    user = _user(superuser=True)
+    users = SimpleNamespace(get_by_id=Mock(return_value=user))
+    service = AuthService(users=users, config=SimpleNamespace(), passkeys=SimpleNamespace())
+
+    service.validate_token_identity(
+        TokenPayload(
+            sub=user.id,
+            username=user.name,
+            super_user=False,
+            level=1,
+            purpose="authentication",
+            mcp_key_scoped=True,
+        )
+    )
+
+
+def test_mcp_scope_claim_cannot_mask_privilege_upgrade():
+    """
+    MCP 降权标记不能把普通用户的内部令牌伪装成超级管理员。
+    """
+    user = _user(superuser=False)
+    users = SimpleNamespace(get_by_id=Mock(return_value=user))
+    service = AuthService(users=users, config=SimpleNamespace(), passkeys=SimpleNamespace())
+
+    with pytest.raises(PermissionError, match="令牌身份或权限上下文不匹配"):
+        service.validate_token_identity(
+            TokenPayload(
+                sub=user.id,
+                username=user.name,
+                super_user=True,
+                level=1,
+                purpose="authentication",
+                mcp_key_scoped=True,
+            )
+        )
+
+
+def test_superuser_claim_mismatch_without_mcp_scope_is_rejected():
+    """
+    非 MCP 受限令牌仍必须与当前超级管理员标记一致，防止旧令牌提权或降权。
+    """
+    user = _user(superuser=True)
+    users = SimpleNamespace(get_by_id=Mock(return_value=user))
+    service = AuthService(users=users, config=SimpleNamespace(), passkeys=SimpleNamespace())
+
+    with pytest.raises(PermissionError, match="令牌身份或权限上下文不匹配"):
+        service.validate_token_identity(
+            TokenPayload(
+                sub=user.id,
+                username=user.name,
+                super_user=False,
+                level=1,
+                purpose="authentication",
+            )
+        )
+
+
 def test_superuser_payload_provider_follows_stable_id_after_admin_rename(monkeypatch):
     """
     管理员改名后，API 凭据应继续绑定原用户而非旧配置用户名。
@@ -718,6 +779,7 @@ def test_auth_exchange_sets_resource_cookie():
         "super_user": user.is_superuser,
         "level": token.level,
         "purpose": "resource",
+        "mcp_key_scoped": None,
     }
 
 
@@ -835,3 +897,16 @@ def test_token_identity_requires_current_local_user(change):
     )
     with pytest.raises(PermissionError):
         service.validate_token_identity(payload)
+
+
+def test_access_token_round_trips_mcp_scope_claim():
+    """
+    个人 MCP 内部令牌保留降权标记，普通登录令牌不隐式声明该标记。
+    """
+    scoped = decode_access_token(create_access_token(
+        userid=7, username="admin", super_user=False, mcp_key_scoped=True,
+    ))
+    plain = decode_access_token(create_access_token(userid=7, username="admin", super_user=True))
+    assert scoped.mcp_key_scoped is True
+    assert scoped.super_user is False
+    assert plain.mcp_key_scoped is None

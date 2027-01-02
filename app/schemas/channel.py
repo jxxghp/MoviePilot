@@ -8,6 +8,7 @@ from typing import Annotated, Final, Literal
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, SerializeAsAny, StringConstraints, model_validator
 from pydantic_core import PydanticCustomError
 
+from app.domain.authorization import AUTHORIZATION_SCOPES, AuthorizationScope
 from app.schemas.common import JsonData
 
 # 宿主渠道扩展的类型契约版本；版本匹配不产生注册或授权。
@@ -16,7 +17,8 @@ CHANNEL_EXTENSION_API_VERSION: Final[int] = 1
 type AdmissionMode = Literal["manual", "manual_rules", "rules", "open"]
 type AutoDownloadMode = Literal["off", "specified", "all"]
 type RuleKind = Literal["user", "group", "private"]
-type InteractionScope = Literal["search", "subscribe", "download", "library"]
+# 渠道配置、入站准入和授权服务共用同一份 Lite 能力目录。
+type InteractionScope = AuthorizationScope
 type ChannelMode = Literal["standard", "app", "bot"]
 type ChannelText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
 type ChannelRevision = Annotated[int, Field(ge=1)]
@@ -224,7 +226,9 @@ class AdmissionRule(InteractionMatch):
     匹配后授予当前事件的业务权限。
     """
 
-    scopes: tuple[InteractionScope, ...] = Field(min_length=1, max_length=4, description="命中此规则时授予当前事件的业务权限")
+    scopes: tuple[InteractionScope, ...] = Field(
+        min_length=1, max_length=len(AUTHORIZATION_SCOPES), description="命中此规则时授予当前事件的业务权限",
+    )
 
 
 class InteractionPolicy(BaseModel):
@@ -438,7 +442,7 @@ class ChannelSettingsView(BaseModel):
     notification_target_kinds: dict[ChannelText, tuple[NotificationTargetKind, ...]] = Field(default_factory=dict, description="按连接公布支持的投递目标")
     admission_modes: dict[ChannelText, tuple[AdmissionMode, ...]] = Field(description="每个交互连接可以验证的接入方式")
     interaction_scopes: tuple[InteractionScope, ...] = Field(
-        default=("search", "subscribe", "download", "library"),
+        default=AUTHORIZATION_SCOPES,
         description="当前后端支持的交互规则能力目录，前端据此过滤提交项",
     )
     rule_kinds: dict[ChannelText, tuple[RuleKind, ...]] = Field(default_factory=dict)
