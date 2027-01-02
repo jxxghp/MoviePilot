@@ -324,7 +324,16 @@ class AuthService:
             raise PermissionError("用户不存在或已禁用")
         if getattr(user, "account_type", "local") != "local":
             raise PermissionError("渠道身份不能使用网页登录凭据")
-        if payload.username != user.name or payload.super_user != user.is_superuser:
+        if payload.username != user.name:
+            raise PermissionError("令牌身份或权限上下文不匹配")
+        # 个人 MCP 密钥受限会话签发的内部令牌会把超级管理员降权为普通权限视图；
+        # 只允许这种“显式降权”声明，不允许借该标记提权或掩盖其他身份变更。
+        privilege_downgrade = (
+            payload.super_user is False
+            and user.is_superuser is True
+            and bool(payload.mcp_key_scoped)
+        )
+        if payload.super_user != user.is_superuser and not privilege_downgrade:
             raise PermissionError("令牌身份或权限上下文不匹配")
 
     def build_token_response(self, user: AuthUser) -> _SchemaToken:

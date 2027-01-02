@@ -276,6 +276,25 @@ def test_executor_keeps_collection_total_visible_in_truncated_tool_preview() -> 
     response.aclose.assert_awaited_once()
 
 
+def test_executor_marks_mcp_user_scoped_token() -> None:
+    """
+    个人 MCP 密钥会话签发的内部令牌应带显式降权标记。
+    """
+    executor = MoviePilotApiExecutor(
+        context=ApiExecutionContext(
+            user_id="1",
+            username="admin",
+            is_admin=False,
+            source="mcp_user",
+        ),
+    )
+
+    with patch("app.agent.api.executor.create_access_token", return_value="token") as create_token:
+        executor._build_headers()
+
+    assert create_token.call_args.kwargs["mcp_key_scoped"] is True
+
+
 def test_executor_serializes_channel_and_source_headers_as_ascii() -> None:
     """
     中文通知渠道和来源必须以 ASCII 形式发送到 Agent API。

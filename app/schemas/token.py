@@ -54,3 +54,7 @@ class TokenPayload(BaseModel):
     agent_operation: Optional[str] = Field(default=None, description="当前受控业务操作，不得复用于其它 API")
     agent_method: Optional[str] = Field(default=None, description="本次内部 API 请求的固定 HTTP 方法")
     agent_path: Optional[str] = Field(default=None, description="本次内部 API 请求的固定路径，不含查询参数")
+    mcp_key_scoped: Optional[bool] = Field(
+        default=None,
+        description="个人 MCP 密钥受限会话签发的内部令牌，超级管理员身份可能按密钥权限降权",
+    )

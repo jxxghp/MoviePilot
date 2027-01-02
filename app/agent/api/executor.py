@@ -174,6 +174,13 @@ class MoviePilotApiExecutor:
                 agent_channel=self._context.channel,
                 agent_channel_user=self._context.channel_user_id,
             )
+        elif self._context.source == "mcp_user":
+            token = create_access_token(
+                userid=int(user_id),
+                username=username,
+                super_user=self._context.is_admin,
+                mcp_key_scoped=True,
+            )
         else:
             token = create_access_token(
                 userid=int(user_id),
