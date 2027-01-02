@@ -105,7 +105,7 @@ def test_storage_deduplicates_provider_alias_and_instance_id():
     with (
         _patch_dirs(dirs),
         patch.object(
-            dashboard_chain.StorageHelper,
+            dashboard_chain.StorageChain,
             "get_storage_references",
             return_value={"u115": instance_id, instance_id: instance_id},
         ),
