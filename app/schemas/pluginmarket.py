@@ -26,6 +26,7 @@ class PluginMarketQuery(BaseModel):
         default="count", description="安装量和评分降序，其余字段升序"
     )
     force: bool = Field(default=False, description="重新读取市场索引并更新快照")
+    wait: bool = Field(default=False, description="存在进行中的后台刷新时等待刷新完成再返回")
 
 
 class PluginMarketOptions(BaseModel):
@@ -57,4 +58,5 @@ class PluginMarketPage(BaseModel):
     total: int = Field(description="筛选后插件总数")
     revision: str = Field(description="快照标识，跨页变化时重新查询首屏")
     stale: bool = Field(default=False, description="刷新失败后正在使用上次可用快照")
+    refreshing: bool = Field(default=False, description="正在后台刷新快照，完成后可静默拉取新数据")
     options: PluginMarketOptions | None = Field(default=None, description="首屏附带的全市场信息")
