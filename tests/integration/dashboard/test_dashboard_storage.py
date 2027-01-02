@@ -84,6 +84,44 @@ def test_storage_queries_each_storage_once():
     assert ret.used_storage == 600.0
 
 
+def test_storage_deduplicates_provider_alias_and_instance_id():
+    """
+    同一账号通过提供方类型别名和实例 ID 引用时只统计一次。
+    """
+    instance_id = "storage-115-account"
+    dirs = [
+        schemas.TransferDirectoryConf(
+            name="兼容类型别名",
+            storage="u115",
+            download_path="/download",
+        ),
+        schemas.TransferDirectoryConf(
+            name="稳定实例 ID",
+            library_path="/media",
+            library_storage=instance_id,
+        ),
+    ]
+
+    with (
+        _patch_dirs(dirs),
+        patch.object(
+            dashboard_chain.StorageHelper,
+            "get_storage_references",
+            return_value={"u115": instance_id, instance_id: instance_id},
+        ),
+        patch.object(
+            dashboard_chain.StorageChain,
+            "manage_storage",
+            return_value=_usage_result(280.0, 100.0),
+        ) as mocked_usage,
+    ):
+        ret = dashboard_endpoint._build_storage()
+
+    mocked_usage.assert_called_once_with(storage=instance_id, action=StorageAction.USAGE.value)
+    assert ret.total_storage == 280.0
+    assert ret.used_storage == 180.0
+
+
 def test_storage_sums_distinct_storages():
     """
     不同存储分别统计并累加。
