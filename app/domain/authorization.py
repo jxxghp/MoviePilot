@@ -225,6 +225,8 @@ CHANNEL_OPERATION_GRANTS = MappingProxyType({
     "subscription.execution.cancel": ChannelOperationGrant(scope="subscribe"),
     # 媒体库存在性是受控的只读查询，和个人播放进度/最近入库列表分开授权。
     "library.exists": ChannelOperationGrant(scope="library"),
+    "library.latest": ChannelOperationGrant(scope="library"),
+    "library.search": ChannelOperationGrant(scope="library"),
     "media.search": ChannelOperationGrant(public=True),
     "media.person.search": ChannelOperationGrant(public=True),
     "media.person.credits": ChannelOperationGrant(public=True),
