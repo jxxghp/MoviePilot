@@ -9,14 +9,15 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Literal
+from urllib.parse import unquote
 
 type AuthorizationScope = Literal["search", "subscribe", "download", "schedule", "agent_chat", "library"]
 
-# 新成员默认拥有的业务能力；助手对话、定时任务、媒体库查询和管理员能力必须单独授予。
-DEFAULT_MEMBER_SCOPES: tuple[AuthorizationScope, ...] = ("search", "subscribe", "download")
+# 开放准入只授予三项传统媒体能力。将来扩大新成员默认权限时不能连带扩大开放准入。
+OPEN_MEDIA_SCOPES: tuple[AuthorizationScope, ...] = ("search", "subscribe", "download")
+DEFAULT_MEMBER_SCOPES = OPEN_MEDIA_SCOPES
 # 授权系统接受的完整能力集合，管理员拥有全部能力。
 AUTHORIZATION_SCOPES: tuple[AuthorizationScope, ...] = (*DEFAULT_MEMBER_SCOPES, "schedule", "agent_chat", "library")
-
 
 def granted_channel_scopes(permissions: object) -> tuple[AuthorizationScope, ...]:
     """
@@ -89,12 +90,111 @@ class ChannelOperationGrant:
 
     def __post_init__(self) -> None:
         """
-        校验公共渠道查询不会同时要求成员能力。
+        校验每个渠道操作只声明公共查询或一个有效成员能力。
 
-        :raises ValueError: 同时声明公共查询和成员能力
+        :raises ValueError: 同时声明两种授权方式或能力缺失、未知
         """
         if self.public and self.scope is not None:
             raise ValueError("公共渠道 operation 不能同时要求成员能力")
+        if not self.public and self.scope not in AUTHORIZATION_SCOPES:
+            raise ValueError("渠道 operation 必须声明有效的成员能力")
+
+
+# 有效规则显式授予媒体库能力后，仅这三项可在没有持久化成员的会话执行。
+CHANNEL_LIBRARY_ROUTES = MappingProxyType({
+    "library.exists": ("GET", "/api/v1/mediaserver/exists"),
+    "library.latest": ("GET", "/api/v1/mediaserver/latest"),
+    "library.search": ("GET", "/api/v1/mediaserver/browse"),
+})
+
+
+# 公共读取只有这里列出的操作、方法和路径有效，签发、网关和 REST 共用同一份合同。
+CHANNEL_PUBLIC_MEDIA_SOURCES = frozenset({"tmdb", "douban", "bangumi", "anilist"})
+CHANNEL_PUBLIC_ROUTES = MappingProxyType({
+    "media.search": ("GET", "/api/v1/media/search"),
+    "media.person.search": ("GET", "/api/v1/media/search"),
+    "media.person.credits": ("GET", "/api/v1/{source}/person/credits/{person_id}"),
+    "media.episode_schedule": ("GET", "/api/v1/tmdb/{tmdbid}/{season}"),
+    "media.detail": ("GET", "/api/v1/media/{media_id}"),
+    "media.episode_groups": ("GET", "/api/v1/media/groups/{tmdbid}"),
+    "media.episode_group.seasons": ("GET", "/api/v1/media/group/seasons/{episode_group}"),
+    "media.seasons": ("GET", "/api/v1/media/seasons"),
+    "music.recognize": ("POST", "/api/v1/music/recognize"),
+    "music.explore": ("GET", "/api/v1/music/explore"),
+    "music.album.get": ("GET", "/api/v1/music/album/{album_id}"),
+    "music.album.related": ("GET", "/api/v1/music/album/{album_id}/related"),
+    "music.artist.get": ("GET", "/api/v1/music/artist/{artist_id}"),
+    "music.artist.albums": ("GET", "/api/v1/music/artist/{artist_id}/albums"),
+    "music.artist.related": ("GET", "/api/v1/music/artist/{artist_id}/related"),
+    "recommendation.list": ("GET", "/api/v1/recommend/agent"),
+    "subscription.shares": ("GET", "/api/v1/subscribe/shares"),
+    "subscription.popular": ("GET", "/api/v1/subscribe/popular"),
+    "subscription.share.statistics": ("GET", "/api/v1/subscribe/share/statistics"),
+    "plugin.statistics": ("GET", "/api/v1/plugin/statistic"),
+})
+
+
+def public_operation_route_template(
+    operation_id: str | None,
+    method: str | None,
+    path: str | None,
+) -> str | None:
+    """
+    校验公共操作的签名路径，并返回应命中的 REST 路由模板。
+
+    :param operation_id: 已审计的公共操作标识
+    :param method: 该操作固定的 HTTP 方法
+    :param path: 网关填入路径参数后的编码路径，不含查询参数
+    :return: 对应的真实路由模板，操作或路径不匹配时返回 None
+    """
+    route = CHANNEL_PUBLIC_ROUTES.get(operation_id or "")
+    if not route or route[0] != method or not path:
+        return None
+    return match_operation_path(route[1], path)
+
+
+def match_operation_path(template: str, path: str) -> str | None:
+    """
+    逐段核对固定路径，返回 REST 实际注册的模板。
+
+    :param template: 宿主注册表中的绝对路径，允许包含单段路径参数
+    :param path: 签发方填充并编码后的路径，不含查询参数
+    :return: 替换数据源后的路由模板，跨段、空参数或非法来源返回 None
+    """
+    expected = template.split("/")
+    actual = unquote(path).split("/")
+    if len(expected) != len(actual):
+        return None
+    for segment, value in zip(expected, actual, strict=True):
+        if not segment.startswith("{"):
+            if value != segment:
+                return None
+        elif value in {"", ".", ".."} or "\\" in value:
+            return None
+        elif segment == "{source}":
+            # 各数据源分别注册路由，只有人物 ID 是实际 REST 路径参数。
+            if value not in CHANNEL_PUBLIC_MEDIA_SOURCES:
+                return None
+            template = template.replace(segment, value)
+    return template
+
+
+def temporary_operation_route_template(
+    operation_id: str | None, method: str | None, path: str | None, *, public: bool,
+) -> str | None:
+    """
+    校验临时对话令牌的固定路由。公共身份和显式规则授权使用互斥的操作集合。
+
+    :param operation_id: 固定操作标识
+    :param method: HTTP 方法
+    :param path: 内部请求路径
+    :param public: 是否仅签发公共查询
+    :return: 预期命中的完整路由模板，不符合时返回 None
+    """
+    if public:
+        return public_operation_route_template(operation_id, method, path)
+    route = CHANNEL_LIBRARY_ROUTES.get(operation_id or "")
+    return route[1] if route and route == (method, path) else None
 
 
 # 渠道 Agent operation 的唯一能力事实源。
@@ -125,6 +225,8 @@ CHANNEL_OPERATION_GRANTS = MappingProxyType({
     "subscription.execution.cancel": ChannelOperationGrant(scope="subscribe"),
     # 媒体库存在性是受控的只读查询，和个人播放进度/最近入库列表分开授权。
     "library.exists": ChannelOperationGrant(scope="library"),
+    "library.latest": ChannelOperationGrant(scope="library"),
+    "library.search": ChannelOperationGrant(scope="library"),
     "media.search": ChannelOperationGrant(public=True),
     "media.person.search": ChannelOperationGrant(public=True),
     "media.person.credits": ChannelOperationGrant(public=True),
@@ -211,6 +313,8 @@ _SUBSCRIBE_MEDIA_TYPE_FEATURES = {
 # 网页登录用户调用白名单业务 API 的最小权限要求。
 # 映射值为满足任一 (category, feature) 条件即放行的元组；空元组表示任意激活登录用户可调用；
 # 未列入此表的操作一律仅允许超级管理员执行。
+# 这些标识供旧版 REST 路由使用。显式登记网页权限例外，避免误将它们开放给 Agent 或渠道。
+WEB_LEGACY_OPERATION_IDS = frozenset({"download.manage", "recommendation.browse", "site.get"})
 WebPermissionRequirement = tuple[str, str | None]
 WEB_OPERATION_REQUIREMENTS: dict[str, tuple[WebPermissionRequirement, ...]] = {
     # 基础登录配置
@@ -228,6 +332,7 @@ WEB_OPERATION_REQUIREMENTS: dict[str, tuple[WebPermissionRequirement, ...]] = {
     "music.explore": (("discovery", "discovery.explore"),),
     "library.latest": (("library", None),),
     "library.browse": (("library", None),),
+    "library.search": (("library", None),),
     # 媒体资料查询（发现、搜索、订阅流程均依赖基础识别与详情）
     "media.search": (
         ("discovery", None),
@@ -521,6 +626,7 @@ def authorize_web_operation(
     operation_id: str,
     *,
     media_type: str | None = None,
+    final_media_type: bool = False,
 ) -> tuple[bool, str]:
     """
     校验网页登录用户是否允许执行指定的白名单业务 API 操作。
@@ -529,6 +635,7 @@ def authorize_web_operation(
     :param permissions: 网页用户权限字典
     :param operation_id: 白名单业务 API 操作 ID
     :param media_type: 可选媒体类型，用于细分订阅功能权限
+    :param final_media_type: 到达写入边界仍无法识别类型时，必须具备全部媒体类型权限
     :return: ``(是否允许, 拒绝原因)`` 二元组
     """
     if is_superuser:
@@ -548,6 +655,11 @@ def authorize_web_operation(
                 return True, ""
             label = WEB_PERMISSION_FEATURE_LABELS.get(media_feature, media_feature)
             return False, f"权限不足：当前账号未开通「{label}」权限，无法执行操作 {operation_id}"
+        if (final_media_type or media_type is not None) and not all(
+            has_web_permission(False, permissions, "subscribe", feature)
+            for feature in set(_SUBSCRIBE_MEDIA_TYPE_FEATURES.values())
+        ):
+            return False, "订阅媒体类型未确定，无法核实当前账号的订阅权限"
 
     for category, feature in requirements:
         if has_web_permission(False, permissions, category, feature):
@@ -564,6 +676,48 @@ def authorize_web_operation(
             labels.append(label)
     needed = "或".join(f"「{label}」" for label in labels)
     return False, f"权限不足：当前账号缺少{needed}权限，无法执行操作 {operation_id}"
+
+
+def channel_operation_allowed(
+    permissions: Mapping[str, Any] | None,
+    operation_id: str,
+    operation_limits: frozenset[str] | None,
+    *,
+    media_type: str | None = None,
+    operation_media_limits: frozenset[tuple[str, str]] | None = None,
+    final_media_type: bool = False,
+) -> bool:
+    """
+    校验非管理员渠道主体的操作权限，公共资料独立放行。
+
+    :param permissions: 当前有效的渠道能力
+    :param operation_id: 固定业务操作标识
+    :param operation_limits: 关联普通网页账号允许的成员操作，未关联或关联超管时为 None
+    :param media_type: 订阅操作的最终媒体类型
+    :param operation_media_limits: 关联普通网页账号按媒体类型收窄的操作集合
+    :param final_media_type: 是否为最终写入校验，此时不能延后识别媒体类型
+    :return: 是否允许本次操作
+    """
+    grant = channel_operation_grant(operation_id)
+    if grant is not None and grant.public:
+        return True
+    scope = grant.scope if grant is not None else None
+    allowed = (
+        scope is not None and permissions is not None and permissions.get(scope) is True
+        and (operation_limits is None or operation_id in operation_limits)
+    )
+    if not allowed:
+        return False
+    if operation_media_limits is None or operation_id not in {"subscription.add", "subscription.update"}:
+        return True
+    media_feature = _resolve_subscribe_media_feature(media_type)
+    if media_feature is None:
+        # 识别前允许暂缺类型，显式的未知类型不能绕过已收窄的媒体权限。
+        return (not final_media_type and media_type is None) or all(
+            (operation_id, kind) in operation_media_limits for kind in ("movie", "tv", "music")
+        )
+    media_name = media_feature.removeprefix("subscribe.")
+    return (operation_id, media_name) in operation_media_limits
 
 
 def linked_account_allows_scope(permissions: Mapping[str, Any], scope: str) -> bool:
